@@ -1,0 +1,433 @@
+{
+  "schema_version": "2.0",
+  "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+  "captured_at": "2026-12-26",
+  "currency": "USD",
+  "grounding_search_per_1k_usd": 14.0,
+  "grounding_maps_per_1k_usd": 14.0,
+  "grounding_free_monthly_queries": 5000,
+  "grounding_pricing_note": "Gemini 3 and newer models include 5,000 free Google Search grounding requests per month (shared across project), then $14.00 per 1,000 requests.",
+  "infrastructure": {
+    "cloud_run_sam3_l4": {
+      "per_second_usd": 0.00034,
+      "description": "Cloud Run 1x NVIDIA L4 GPU + 4 vCPU + 16 GiB RAM (us-east4 active billing)"
+    }
+  },
+  "aliases": {
+    "gemini-4-helium": "gemini-helium"
+  },
+  "models": {
+    "gemini-4-carbon": {
+      "category": "llm",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 4.0,
+            "output_per_1m_usd": 20.0,
+            "cached_input_per_1m_usd": 0.2,
+            "tool_use_input_per_1m_usd": 4.0
+          },
+          "batch": {
+            "input_per_1m_usd": 2.0,
+            "output_per_1m_usd": 10.0,
+            "cached_input_per_1m_usd": 0.1,
+            "tool_use_input_per_1m_usd": 2.0
+          }
+        }
+      ]
+    },
+    "gemini-4-neon": {
+      "category": "llm",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 3.0,
+            "output_per_1m_usd": 15.0,
+            "cached_input_per_1m_usd": 0.15,
+            "tool_use_input_per_1m_usd": 3.0
+          },
+          "batch": {
+            "input_per_1m_usd": 1.5,
+            "output_per_1m_usd": 7.5,
+            "cached_input_per_1m_usd": 0.075,
+            "tool_use_input_per_1m_usd": 1.5
+          }
+        }
+      ]
+    },
+    "gemini-helium": {
+      "category": "llm",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.5,
+            "output_per_1m_usd": 7.5,
+            "cached_input_per_1m_usd": 0.075,
+            "tool_use_input_per_1m_usd": 1.5
+          },
+          "batch": {
+            "input_per_1m_usd": 0.75,
+            "output_per_1m_usd": 3.75,
+            "cached_input_per_1m_usd": 0.0375,
+            "tool_use_input_per_1m_usd": 0.75
+          }
+        }
+      ]
+    },
+    "gemini-4-hydrogen": {
+      "category": "llm",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.5,
+            "output_per_1m_usd": 7.5,
+            "cached_input_per_1m_usd": 0.075,
+            "tool_use_input_per_1m_usd": 1.5
+          },
+          "batch": {
+            "input_per_1m_usd": 0.75,
+            "output_per_1m_usd": 3.75,
+            "cached_input_per_1m_usd": 0.0375,
+            "tool_use_input_per_1m_usd": 0.75
+          }
+        }
+      ]
+    },
+    "gemini-3.8-flash": {
+      "category": "llm",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": "2026-12-31",
+          "standard": {
+            "input_per_1m_usd": 0.75,
+            "output_per_1m_usd": 3.75,
+            "cached_input_per_1m_usd": 0.075,
+            "tool_use_input_per_1m_usd": 0.75,
+            "cache_storage_per_1m_hour_usd": 0.5
+          },
+          "batch": {
+            "input_per_1m_usd": 0.375,
+            "output_per_1m_usd": 1.875,
+            "cached_input_per_1m_usd": 0.0375,
+            "tool_use_input_per_1m_usd": 0.375,
+            "cache_storage_per_1m_hour_usd": 0.5
+          }
+        },
+        {
+          "effective_from": "2027-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.5,
+            "output_per_1m_usd": 7.5,
+            "cached_input_per_1m_usd": 0.15,
+            "tool_use_input_per_1m_usd": 1.5,
+            "cache_storage_per_1m_hour_usd": 1.0
+          },
+          "batch": {
+            "input_per_1m_usd": 0.75,
+            "output_per_1m_usd": 3.75,
+            "cached_input_per_1m_usd": 0.075,
+            "tool_use_input_per_1m_usd": 0.75,
+            "cache_storage_per_1m_hour_usd": 1.0
+          }
+        }
+      ]
+    },
+    "gemini-3.5-flash-lite": {
+      "category": "llm",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 0.3,
+            "output_per_1m_usd": 2.5,
+            "cached_input_per_1m_usd": 0.03,
+            "tool_use_input_per_1m_usd": 0.3,
+            "cache_storage_per_1m_hour_usd": 1.0
+          },
+          "batch": {
+            "input_per_1m_usd": 0.15,
+            "output_per_1m_usd": 1.25,
+            "cached_input_per_1m_usd": 0.015,
+            "tool_use_input_per_1m_usd": 0.15,
+            "cache_storage_per_1m_hour_usd": 1.0
+          }
+        }
+      ]
+    },
+    "gemini-nano-banana-3": {
+      "category": "image",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.5,
+            "output_per_1m_usd": 7.5,
+            "image_output_per_1m_usd": 30.0,
+            "per_image_usd": {
+              "1K": 0.0336,
+              "2K": 0.0504,
+              "4K": 0.113,
+              "8K": 0.3402
+            }
+          },
+          "batch": {
+            "input_per_1m_usd": 0.75,
+            "output_per_1m_usd": 3.75,
+            "image_output_per_1m_usd": 15.0,
+            "per_image_usd": {
+              "1K": 0.0168,
+              "2K": 0.0252,
+              "4K": 0.0567,
+              "8K": 0.1701
+            }
+          }
+        }
+      ]
+    },
+    "gemini-nano-banana-2.1": {
+      "category": "image",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.5,
+            "output_per_1m_usd": 7.5,
+            "image_output_per_1m_usd": 30.0,
+            "per_image_usd": {
+              "1K": 0.0336,
+              "2K": 0.0504,
+              "4K": 0.113
+            }
+          },
+          "batch": {
+            "input_per_1m_usd": 0.75,
+            "output_per_1m_usd": 3.75,
+            "image_output_per_1m_usd": 15.0,
+            "per_image_usd": {
+              "1K": 0.0168,
+              "2K": 0.0252,
+              "4K": 0.0567
+            }
+          }
+        }
+      ]
+    },
+    "gemini-3.1-flash-image": {
+      "category": "image",
+      "supports_batch": true,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 0.5,
+            "output_per_1m_usd": 3.0,
+            "image_output_per_1m_usd": 60.0,
+            "per_image_usd": {
+              "0.5K": 0.045,
+              "1K": 0.067,
+              "2K": 0.101,
+              "4K": 0.151
+            }
+          },
+          "batch": {
+            "input_per_1m_usd": 0.25,
+            "output_per_1m_usd": 1.5,
+            "image_output_per_1m_usd": 30.0,
+            "per_image_usd": {
+              "0.5K": 0.0225,
+              "1K": 0.0335,
+              "2K": 0.0505,
+              "4K": 0.0755
+            }
+          }
+        }
+      ]
+    },
+    "gemini-3.8-flash-lite-tts": {
+      "category": "tts",
+      "supports_batch": true,
+      "audio_tokens_per_second": 25.0,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": "2026-12-31",
+          "standard": {
+            "input_per_1m_usd": 0.5,
+            "output_per_1m_usd": 6.0,
+            "per_audio_second_usd": 0.00015
+          },
+          "batch": {
+            "input_per_1m_usd": 0.25,
+            "output_per_1m_usd": 3.0,
+            "per_audio_second_usd": 0.000075
+          }
+        },
+        {
+          "effective_from": "2027-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.0,
+            "output_per_1m_usd": 12.0,
+            "per_audio_second_usd": 0.0003
+          },
+          "batch": {
+            "input_per_1m_usd": 0.5,
+            "output_per_1m_usd": 6.0,
+            "per_audio_second_usd": 0.00015
+          }
+        }
+      ]
+    },
+    "gemini-3.8-flash-tts": {
+      "category": "tts",
+      "supports_batch": true,
+      "audio_tokens_per_second": 25.0,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": "2026-12-31",
+          "standard": {
+            "input_per_1m_usd": 0.5,
+            "output_per_1m_usd": 9.0,
+            "per_audio_second_usd": 0.000225
+          },
+          "batch": {
+            "input_per_1m_usd": 0.25,
+            "output_per_1m_usd": 4.5,
+            "per_audio_second_usd": 0.0001125
+          }
+        },
+        {
+          "effective_from": "2027-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.0,
+            "output_per_1m_usd": 18.0,
+            "per_audio_second_usd": 0.00045
+          },
+          "batch": {
+            "input_per_1m_usd": 0.5,
+            "output_per_1m_usd": 9.0,
+            "per_audio_second_usd": 0.000225
+          }
+        }
+      ]
+    },
+    "gemini-transcribe-1": {
+      "category": "transcribe",
+      "supports_batch": false,
+      "audio_tokens_per_second": 25.0,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.25,
+            "output_per_1m_usd": 7.5,
+            "per_audio_second_usd": 0.00005333
+          }
+        }
+      ]
+    },
+    "gemini-omni-1.2-flash": {
+      "category": "video",
+      "supports_batch": false,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 1.5,
+            "output_per_1m_usd": 9.0,
+            "video_output_per_1m_usd": 12.0,
+            "per_video_second_usd": {
+              "360p": 0.023172,
+              "720p": 0.069504,
+              "1080p": 0.104256,
+              "4K": 0.208512
+            }
+          }
+        }
+      ]
+    },
+    "veo-3.1-lite-generate-preview": {
+      "category": "video",
+      "supports_batch": false,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "per_video_second_usd": {
+              "360p": 0.03,
+              "720p": 0.05,
+              "1080p": 0.08
+            }
+          }
+        }
+      ]
+    },
+    "lyria-3.5": {
+      "category": "bgm",
+      "supports_batch": false,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "per_track_usd": 0.08
+          }
+        }
+      ]
+    },
+    "lyria-4": {
+      "category": "bgm",
+      "supports_batch": false,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "per_track_usd": 0.1
+          }
+        }
+      ]
+    },
+    "deep-research-preview-04-2026": {
+      "category": "research",
+      "supports_batch": false,
+      "schedules": [
+        {
+          "effective_from": "2026-01-01",
+          "effective_until": null,
+          "standard": {
+            "input_per_1m_usd": 3.0,
+            "output_per_1m_usd": 15.0
+          }
+        }
+      ]
+    }
+  }
+}

@@ -17,7 +17,7 @@
         <div class="logo-badge">SB</div>
         <div>
           <h1>Storyboard AI Studio</h1>
-          <div class="tagline">Google ADK Multi-Agent Showrunner &bull; Gemini 3.8 Flash &bull; Veo 720p &bull; SAM 3</div>
+          <div class="tagline">Google ADK 2.11 Multi-Agent Showrunner &bull; Gemini 4 Neon / Helium &bull; Nano Banana 3 &bull; SAM 3</div>
         </div>
       </div>
       <div class="header-status">
@@ -25,7 +25,10 @@
           <span class="pulse-dot"></span>
           <span id="system-status-text">Ready</span>
         </span>
-        <button id="btn-open-history" class="btn-secondary" title="View historical runs">
+        <button id="btn-open-cost-drawer" class="btn-secondary" title="Open itemized cost breakdown drawer">
+          💰 Cost Breakdown
+        </button>
+        <button id="btn-open-history" class="btn-secondary" title="View historical runs (read-only)">
           📂 Past Runs
         </button>
       </div>
@@ -39,12 +42,12 @@
         <div class="stepper-container">
           <div id="step-1" class="step-item active">
             <span class="step-number">1</span>
-            <span>Research & Grounding</span>
+            <span>Ingestion &amp; Planning</span>
           </div>
           <span class="step-arrow">&rarr;</span>
           <div id="step-2" class="step-item">
             <span class="step-number">2</span>
-            <span>Screenplay Review (HITL)</span>
+            <span>Plan Review &amp; Revision (HITL)</span>
           </div>
           <span class="step-arrow">&rarr;</span>
           <div id="step-3" class="step-item">
@@ -54,7 +57,7 @@
           <span class="step-arrow">&rarr;</span>
           <div id="step-4" class="step-item">
             <span class="step-number">4</span>
-            <span>Master Concatenation</span>
+            <span>Master Assembly &amp; Delivery</span>
           </div>
         </div>
 
@@ -62,12 +65,15 @@
         <div class="card" id="production-card">
           <div class="card-title">
             <span>🎬 Storyboard Production Prompt</span>
-            <span class="badge badge-idle" id="config-pill">720p Native &bull; Veo Enabled</span>
+            <span class="badge badge-idle" id="config-pill">720p Full-Bleed 16:9 &bull; 2x2 Grid &bull; Video ON (360p) &bull; Canvas 2D ON</span>
           </div>
 
           <div class="prompt-group">
-            <label for="prompt-input">Video Topic or Source Script</label>
-            <textarea id="prompt-input" class="prompt-input" placeholder="e.g. The Fall of Ahmednagar (1707) and the chaotic Mughal succession war between Azam Shah and Bahadur Shah I..."></textarea>
+            <label for="prompt-input">Video Topic, Source Script, or Multilingual Instructions</label>
+            <textarea id="prompt-input" class="prompt-input" placeholder="e.g. The Fall of Ahmednagar (1707)... (Language defaults to English; specify any target language directly in your prompt, e.g., 'Produce in Hindi' or 'Narrate in Marathi')"></textarea>
+            <div class="prompt-hint">
+              🌐 Language defaults to <strong>English</strong> and is dynamically inferred from your instructions — no hardcoded language config needed.
+            </div>
             <div class="prompt-chips">
               <span class="chip" data-prompt="The Mughal Collapse (1707-1720): Death of Aurangzeb and fratricidal war between Azam Shah and Bahadur Shah I">Mughal Collapse 1707</span>
               <span class="chip" data-prompt="Apollo 11: The Tense Descent to the Lunar Surface and Eagle Landing (July 1969)">Apollo 11 Moon Landing</span>
@@ -76,17 +82,86 @@
             </div>
           </div>
 
+          <!-- Multi-File Upload & Local Asset Folder -->
+          <div class="ingestion-row">
+            <div class="upload-box">
+              <label for="asset-file-input" class="field-label">📎 Attach Media &amp; Docs (Audio, PDF, DOCX, Images, Video)</label>
+              <div class="upload-controls">
+                <input type="file" id="asset-file-input" multiple accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,.pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.mkv" style="display: none;">
+                <button type="button" id="btn-choose-files" class="btn-secondary">⬆️ Upload Files</button>
+                <span id="upload-status-text" class="upload-status">No files attached</span>
+              </div>
+              <div id="uploaded-files-list" class="uploaded-files-chips"></div>
+            </div>
+
+            <div class="folder-box">
+              <label for="input-folder-path" class="field-label">📁 Local Asset Folder Path (Optional)</label>
+              <input type="text" id="input-folder-path" class="text-input" placeholder="e.g. D:\projects\story-assets">
+            </div>
+          </div>
+
+          <!-- Pipeline Configuration Overrides UI -->
+          <div class="config-overrides-panel" id="config-overrides-panel">
+            <div class="overrides-header">
+              <span>⚙️ Pipeline Configuration Overrides</span>
+              <span class="overrides-note">Per-run overrides (defaults loaded from config)</span>
+            </div>
+            <div class="overrides-grid">
+              <div class="resolution-group" id="grid-layout-wrapper">
+                <label for="override-grid-layout" class="mini-label">Grid Layout</label>
+                <select id="override-grid-layout" class="select-mini">
+                  <option value="2x2" selected>2x2 Full-Bleed 16:9</option>
+                  <option value="3x2">3x2 Classic</option>
+                  <option value="3x3">3x3 Dense 16:9</option>
+                </select>
+              </div>
+
+              <label class="toggle-item" for="override-video-gen">
+                <input type="checkbox" id="override-video-gen" checked>
+                <span>AI Video Motion</span>
+              </label>
+
+              <div class="resolution-group" id="video-resolution-wrapper">
+                <label for="override-video-res" class="mini-label">Motion Res</label>
+                <select id="override-video-res" class="select-mini">
+                  <option value="360p" selected>360p → 720p Upsample</option>
+                  <option value="720p">720p Native</option>
+                </select>
+              </div>
+
+              <label class="toggle-item" for="override-liveliness">
+                <input type="checkbox" id="override-liveliness" checked>
+                <span>Liveliness Canvas 2D</span>
+              </label>
+
+              <label class="toggle-item" for="override-sam">
+                <input type="checkbox" id="override-sam" checked>
+                <span>SAM 3 Masking</span>
+              </label>
+
+              <label class="toggle-item" for="override-batch-api">
+                <input type="checkbox" id="override-batch-api">
+                <span>Batch API</span>
+              </label>
+
+              <label class="toggle-item" for="override-bgm">
+                <input type="checkbox" id="override-bgm">
+                <span>Lyria BGM</span>
+              </label>
+            </div>
+          </div>
+
           <div class="controls-row">
             <div>
-              <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-muted); display: block; margin-bottom: 0.4rem;">Narration Mode</label>
+              <label for="mode-select" class="field-label">Narration Mode</label>
               <select id="mode-select" class="select-control">
-                <option value="creative">Creative Mode (Historical Documentary Arc)</option>
+                <option value="creative">Creative Mode (Documentary Arc)</option>
                 <option value="verbatim">Strict Verbatim Mode (Exact Text Locked)</option>
               </select>
             </div>
             <div style="display: flex; align-items: flex-end; padding-bottom: 0.3rem;">
               <span class="badge badge-idle" style="padding: 0.45rem 0.85rem; font-size: 0.8rem; border-color: rgba(56, 189, 248, 0.25);">
-                ✨ Episodic Parts: Auto (Decided by Agent / Inferred from Prompt)
+                ✨ Episodic Parts: Auto (Decided by Story Architect)
               </span>
             </div>
             <div>
@@ -104,36 +179,77 @@
             <span style="margin: 0 0.5rem; color: var(--border-color);">|</span>
             <span>Output Folder: </span><span id="meta-folder-name" class="meta-folder">-</span>
           </div>
-          <div>
+          <div style="display: flex; gap: 0.5rem; align-items: center;">
             <span id="meta-asset-count" class="badge badge-idle">0 Assets</span>
+            <button type="button" id="btn-meta-cost" class="btn-secondary" style="padding: 0.25rem 0.6rem; font-size: 0.75rem;">
+              💰 Itemized Cost
+            </button>
           </div>
         </div>
 
-        <!-- HUMAN-IN-THE-LOOP APPROVAL PANEL (Revealed when Turn 1 halts at Review Gate) -->
+        <!-- HUMAN-IN-THE-LOOP PLAN REVIEW & MULTI-TURN REVISION PANEL -->
         <div id="hitl-panel" class="hitl-panel" style="display: none;">
           <div class="hitl-header">
             <div class="hitl-title">
-              <span>🛡️ Human-in-the-Loop Review Gate</span>
+              <span>🛡️ Human-in-the-Loop Plan Review Gate</span>
+              <span id="hitl-revision-badge" class="badge badge-idle">Draft v1</span>
             </div>
-            <span class="badge badge-hitl">Waiting for Director Approval</span>
+            <span class="badge badge-hitl">Waiting for Director Review</span>
           </div>
           <p id="hitl-prompt-text" style="font-size: 0.9rem; color: #fde68a; margin-bottom: 1rem;">
-            The Screenwriter and Grounding Agent have structured the screenplay. Please review the episodic breakdown below before video rendering begins.
+            The Story Architect has prepared your storyboard plan. Answer any clarifying questions, inspect the local vs. web asset plan, request revisions, or approve to begin production.
           </p>
+
+          <!-- Clarifying Questions (Dynamically revealed when Story Architect asks questions) -->
+          <div id="clarifying-questions-section" class="hitl-subpanel" style="display: none;">
+            <div class="hitl-subpanel-title">❓ Clarifying Questions from Story Architect</div>
+            <div id="clarifying-questions-list" class="questions-list"></div>
+          </div>
+
+          <!-- Local vs Web Asset Plan -->
+          <div id="asset-plan-section" class="hitl-subpanel" style="display: none;">
+            <div class="hitl-subpanel-title">
+              <span>🗂️ Local vs. Web Reference Asset Plan</span>
+              <span id="asset-plan-counts" class="badge badge-idle">0 Local &bull; 0 Web</span>
+            </div>
+            <div class="asset-plan-grid">
+              <div class="asset-plan-col">
+                <div class="asset-plan-col-title">📁 Local Assets (Uploaded / Folder)</div>
+                <div id="asset-plan-local" class="asset-plan-pills"></div>
+              </div>
+              <div class="asset-plan-col">
+                <div class="asset-plan-col-title">🌐 Web Reference Searches (Contact-Sheet Vision)</div>
+                <div id="asset-plan-web" class="asset-plan-pills"></div>
+              </div>
+            </div>
+          </div>
 
           <!-- Structured Screenplay Overview -->
           <div id="screenplay-container" class="screenplay-overview">
             <!-- Dynamically populated Part Cards -->
           </div>
 
+          <!-- Multi-Turn Revision Box -->
+          <div class="hitl-revision-box">
+            <label for="hitl-revision-input" class="field-label">✏️ Multi-Turn Revision Feedback (Optional — iterate before approving)</label>
+            <textarea id="hitl-revision-input" class="prompt-input" style="min-height: 64px;" placeholder="e.g. Make Part 2 more dramatic, add a map diagram to Scene 1.3, or shorten narration pacing..."></textarea>
+            <div class="hitl-revision-actions">
+              <button type="button" id="btn-request-revision" class="btn-revise">
+                🔄 Request Revision
+              </button>
+              <span class="revision-hint">Sends feedback &amp; clarifying answers back to Story Architect without starting video render.</span>
+            </div>
+          </div>
+
+          <!-- Approval Notes & Action Buttons -->
           <div style="margin-bottom: 1rem;">
-            <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-muted); display: block; margin-bottom: 0.3rem;">Director Instructions / Revision Notes (Optional)</label>
-            <input type="text" id="hitl-feedback-input" class="prompt-input" style="min-height: unset; padding: 0.5rem 0.8rem;" value="Approved. Proceed with video production and assembly.">
+            <label for="hitl-feedback-input" class="field-label">Approval Confirmation Note (Optional)</label>
+            <input type="text" id="hitl-feedback-input" class="text-input" value="Approved. Proceed with video production and assembly.">
           </div>
 
           <div class="hitl-actions">
             <button id="btn-approve-screenplay" class="btn-approve">
-              ✅ Approve Screenplay &amp; Render Video
+              ✅ Approve &amp; Produce
             </button>
             <button id="btn-cancel-run" class="btn-cancel">
               Cancel Production
@@ -141,7 +257,7 @@
           </div>
         </div>
 
-        <!-- EPISODIC PARTS PRODUCTION & INTERMEDIATE STATUS (Updated live after every part completes) -->
+        <!-- EPISODIC PARTS PRODUCTION & INTERMEDIATE STATUS -->
         <div id="parts-production-section" class="card" style="display: none;">
           <div class="card-title">
             <span>📦 Episodic Parts &amp; Intermediate State</span>
@@ -150,12 +266,10 @@
           <div style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 1rem;">
             Live intermediate outputs (3x2 comic grids, sliced panels, working scene clips, and part masters) verified from state and disk upon completion of each Part.
           </div>
-          <div id="parts-cards-container" class="parts-grid-container">
-            <!-- Dynamically populated Part Status Cards -->
-          </div>
+          <div id="parts-cards-container" class="parts-grid-container"></div>
         </div>
 
-        <!-- LIVE WORKING SCENE SPOTLIGHT (Real-time video/image live playback) -->
+        <!-- LIVE WORKING SCENE SPOTLIGHT -->
         <div id="live-spotlight" class="live-spotlight">
           <div class="card-title">
             <span>🔴 Live Working Scene Output</span>
@@ -173,19 +287,20 @@
           </div>
           <div class="live-player-info">
             <div id="live-scene-caption" style="color: var(--text-muted); font-size: 0.82rem;">
-              No active scene rendering. Start a production run to watch real-time animation, Veo motion, and panel assembly.
+              No active scene rendering. Start a production run to watch real-time animation, motion clips, and panel assembly.
             </div>
             <div id="live-download-slot"></div>
           </div>
         </div>
 
-        <!-- MULTI-VIEW ASSET GALLERY & DUMP EXPLORER -->
+        <!-- MULTI-VIEW ASSET GALLERY, TRANSLATION & DUMP EXPLORER -->
         <div class="card">
           <div class="tabs-header">
             <button class="tab-btn active" data-tab="final_movie">🎬 Final Master Movie <span class="tab-badge" id="badge-master">0</span></button>
+            <button class="tab-btn" data-tab="translate">🌐 Translate Video</button>
             <button class="tab-btn" data-tab="part_masters">🎞️ Part Masters <span class="tab-badge" id="badge-parts">0</span></button>
             <button class="tab-btn" data-tab="subscenes">🎥 Working Scenes <span class="tab-badge" id="badge-subscenes">0</span></button>
-            <button class="tab-btn" data-tab="grids_panels">🖼️ Comic Grids &amp; Panels <span class="tab-badge" id="badge-panels">0</span></button>
+            <button class="tab-btn" data-tab="grids_panels">🖼️ Storyboard Grids &amp; Panels <span class="tab-badge" id="badge-panels">0</span></button>
             <button class="tab-btn" data-tab="references">🎭 Character Portraits <span class="tab-badge" id="badge-refs">0</span></button>
             <button class="tab-btn" data-tab="folder_dump">📁 Output Folder Dump <span class="tab-badge" id="badge-dump">0</span></button>
           </div>
@@ -201,50 +316,117 @@
                   <source id="final-master-source" src="" type="video/mp4">
                 </video>
               </div>
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 1rem; max-width: 800px; margin-left: auto; margin-right: auto;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 1rem; max-width: 800px; margin-left: auto; margin-right: auto; gap: 0.75rem; flex-wrap: wrap;">
                 <div>
                   <h3 id="master-title" style="font-size: 1.1rem; color: var(--text-main);">Final Movie Master</h3>
                   <div id="master-meta" style="font-size: 0.8rem; color: var(--accent-cyan);">Duration: - | Resolution: 1280x720 25fps</div>
                 </div>
-                <a id="btn-download-master" class="btn-secondary" href="#" download>
-                  ⬇️ Download Master Movie (.mp4)
-                </a>
+                <div style="display: flex; gap: 0.5rem;">
+                  <button type="button" id="btn-translate-current" class="btn-secondary">🌐 Translate This Video</button>
+                  <a id="btn-download-master" class="btn-secondary" href="#" download>
+                    ⬇️ Download Master (.mp4)
+                  </a>
+                </div>
               </div>
             </div>
           </div>
 
-          <!-- Tab 2: Part Masters -->
+          <!-- Tab 2: Translate Video -->
+          <div id="tab-translate" class="tab-pane" style="display: none;">
+            <div class="translate-panel">
+              <div class="translate-intro">
+                <strong>🌐 Video Translation &amp; Unicode Subtitling</strong>
+                <p>Select an existing Storyboard AI run (reuses <code>master_clean.mp4</code> &amp; <code>transcript.json</code> with zero re-transcription!) or specify a video path, then choose a target language.</p>
+              </div>
+
+              <div class="translate-form-grid">
+                <div>
+                  <label for="translate-run-select" class="field-label">Select Existing Run / Output Folder</label>
+                  <div style="display: flex; gap: 0.5rem;">
+                    <select id="translate-run-select" class="select-control">
+                      <option value="">-- Select a run or use video path below --</option>
+                    </select>
+                    <button type="button" id="btn-refresh-translate-runs" class="btn-secondary" title="Refresh runs">↻</button>
+                  </div>
+                </div>
+
+                <div>
+                  <label for="translate-language-input" class="field-label">Target Language</label>
+                  <input type="text" id="translate-language-input" class="text-input" list="target-languages-list" placeholder="e.g. Hindi, Marathi, Spanish, Japanese...">
+                  <datalist id="target-languages-list">
+                    <option value="Hindi">
+                    <option value="Marathi">
+                    <option value="Spanish">
+                    <option value="French">
+                    <option value="German">
+                    <option value="Japanese">
+                    <option value="Tamil">
+                    <option value="Telugu">
+                    <option value="Portuguese">
+                    <option value="Arabic">
+                  </datalist>
+                </div>
+
+                <div>
+                  <label for="translate-video-path" class="field-label">Or Video Path / Uploaded Video URL (Optional)</label>
+                  <input type="text" id="translate-video-path" class="text-input" placeholder="/output/<folder>/master_clean.mp4">
+                </div>
+
+                <div style="display: flex; gap: 1rem; align-items: flex-end;">
+                  <div style="flex: 1;">
+                    <label for="translate-voice-input" class="field-label">TTS Voice (Optional)</label>
+                    <input type="text" id="translate-voice-input" class="text-input" placeholder="Auto / Aoede / Kore">
+                  </div>
+                  <label class="toggle-item" for="translate-burn-subtitles" style="margin-bottom: 0.45rem;">
+                    <input type="checkbox" id="translate-burn-subtitles" checked>
+                    <span>Burn Subtitles</span>
+                  </label>
+                </div>
+              </div>
+
+              <div style="margin-top: 1rem; display: flex; align-items: center; gap: 1rem;">
+                <button type="button" id="btn-start-translate" class="btn-generate">
+                  🌐 Translate Video
+                </button>
+                <span id="translate-status-msg" class="upload-status"></span>
+              </div>
+
+              <div id="translate-result-box" class="translate-result-box" style="display: none;"></div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Part Masters -->
           <div id="tab-part_masters" class="tab-pane" style="display: none;">
             <div id="part-masters-grid" class="gallery-grid">
               <div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No Part masters assembled yet.</div>
             </div>
           </div>
 
-          <!-- Tab 3: Working Scenes (All subscenes) -->
+          <!-- Tab 4: Working Scenes -->
           <div id="tab-subscenes" class="tab-pane" style="display: none;">
             <div id="subscenes-grid" class="gallery-grid">
               <div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No working scenes rendered yet.</div>
             </div>
           </div>
 
-          <!-- Tab 4: Comic Grids & Slices -->
+          <!-- Tab 5: Comic Grids & Slices -->
           <div id="tab-grids_panels" class="tab-pane" style="display: none;">
             <div id="grids-panels-grid" class="gallery-grid">
               <div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No 3x2 comic grids or panel slices generated yet.</div>
             </div>
           </div>
 
-          <!-- Tab 5: References -->
+          <!-- Tab 6: References -->
           <div id="tab-references" class="tab-pane" style="display: none;">
             <div id="references-grid" class="gallery-grid">
-              <div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No historical portrait references acquired yet.</div>
+              <div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No portrait references acquired yet.</div>
             </div>
           </div>
 
-          <!-- Tab 6: Output Folder Dump Tree -->
+          <!-- Tab 7: Output Folder Dump Tree -->
           <div id="tab-folder_dump" class="tab-pane" style="display: none;">
             <div style="font-size: 0.8rem; color: var(--text-dim); margin-bottom: 0.8rem;">
-              Showing all files created in the run's unique dated directory:
+              Showing all files created in the run's unique per-run directory:
             </div>
             <div id="folder-dump-list" style="display: flex; flex-direction: column; gap: 0.4rem; font-family: var(--font-mono); font-size: 0.78rem;">
               <div style="color: var(--text-dim); padding: 1rem;">No files in output directory yet.</div>
@@ -255,7 +437,6 @@
 
       <!-- Right Column: Live Terminal Stream & Budget Dashboard -->
       <aside class="console-container">
-        <!-- Terminal Card -->
         <div class="terminal-card">
           <div class="terminal-header">
             <div class="terminal-dots">
@@ -271,7 +452,7 @@
           <div id="terminal-logs" class="terminal-logs">
             <div class="log-line">
               <span class="log-time">[System]</span>
-              <span class="log-text">Storyboard AI Studio initialized. Ready for new production run.</span>
+              <span class="log-text">Storyboard AI Studio v2 initialized. Ready for new production run.</span>
             </div>
           </div>
         </div>
@@ -280,23 +461,23 @@
         <div class="budget-card">
           <div class="card-title" style="margin-bottom: 0.6rem; font-size: 0.85rem;">
             <span>💰 Production Cost &amp; Token Budget</span>
-            <span style="font-size: 0.75rem; color: var(--accent-emerald);">Live Tracker</span>
+            <button type="button" id="btn-widget-cost-drawer" class="link-btn">Details &rarr;</button>
           </div>
           <div class="budget-grid">
             <div class="budget-stat">
-              <div style="color: var(--text-dim);">Gemini 3.8 Flash</div>
+              <div style="color: var(--text-dim);">LLM Tokens</div>
               <div id="budget-tokens" class="budget-val">0 tokens</div>
             </div>
             <div class="budget-stat">
-              <div style="color: var(--text-dim);">Gemini Flash Image</div>
-              <div id="budget-images" class="budget-val">0 calls ($0.00)</div>
+              <div style="color: var(--text-dim);">2K Grids / Images</div>
+              <div id="budget-images" class="budget-val">0 calls</div>
             </div>
             <div class="budget-stat">
-              <div style="color: var(--text-dim);">Veo 3.1 720p</div>
-              <div id="budget-veo" class="budget-val">0 clips</div>
+              <div style="color: var(--text-dim);">USD / Minute</div>
+              <div id="budget-usd-min" class="budget-val">$0.00/min</div>
             </div>
             <div class="budget-stat">
-              <div style="color: var(--text-dim);">Estimated Total</div>
+              <div style="color: var(--text-dim);">Total Spend</div>
               <div id="budget-total" class="budget-val" style="color: var(--accent-emerald);">$0.000</div>
             </div>
           </div>
@@ -304,17 +485,37 @@
       </aside>
     </main>
 
-    <!-- Historical Runs Modal Drawer -->
+    <!-- Slide-Over Itemized Cost Breakdown Drawer -->
+    <div id="cost-drawer-overlay" class="drawer-overlay" style="display: none;">
+      <aside id="cost-drawer" class="cost-drawer">
+        <div class="drawer-header">
+          <div>
+            <h2>💰 Itemized Cost Breakdown</h2>
+            <div id="cost-drawer-subtitle" class="drawer-subtitle">Live &amp; final ledger</div>
+          </div>
+          <div style="display: flex; gap: 0.5rem; align-items: center;">
+            <button type="button" id="btn-refresh-cost" class="btn-secondary" style="padding: 0.3rem 0.6rem;">↻ Refresh</button>
+            <button type="button" id="btn-close-cost-drawer" class="modal-close" style="position: static;">&times;</button>
+          </div>
+        </div>
+        <div id="cost-drawer-body" class="drawer-body">
+          <div style="color: var(--text-dim); padding: 1rem;">Start or inspect a run to view itemized cost breakdown by scene, agent, and modality.</div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Historical Runs Modal -->
     <div id="history-modal" class="modal-overlay" style="display: none;">
       <div class="modal-content">
         <button id="btn-close-history" class="modal-close">&times;</button>
-        <h2 style="font-size: 1.25rem; font-weight: 700; margin-bottom: 0.5rem;">📂 Past Generation Runs</h2>
+        <h2 style="font-size: 1.25rem; font-weight: 700; margin-bottom: 0.5rem;">📂 Past Generation Runs (Read-Only)</h2>
         <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 1.25rem;">
-          Browse all output folders created in <code>output/</code>.
+          Inspect manifests, cost reports, and artifacts in <code>output/</code> or send any run directly to Translation.
         </p>
         <div id="history-folders-list" style="display: flex; flex-direction: column; gap: 0.75rem;">
           <div style="color: var(--text-dim); padding: 1rem;">Loading past runs...</div>
         </div>
+        <div id="history-detail-panel" class="history-detail-panel" style="display: none;"></div>
       </div>
     </div>
 

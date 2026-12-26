@@ -1,13 +1,18 @@
-// Storyboard AI Studio - Client Application
+// Storyboard AI Studio v2 - Client Application
 (function () {
   'use strict';
 
   // State
   let currentRunId = null;
+  let currentFolderName = null;
+  let inspectedCostTarget = null;
   let eventSource = null;
   let currentRunState = null;
   let activeTab = 'final_movie';
   let activeScreenplay = [];
+  let activeClarifyingQuestions = [];
+  let stagedUploadSessionId = null;
+  let stagedUploadedFiles = [];
 
   // DOM Elements
   const promptInput = document.getElementById('prompt-input');
@@ -16,14 +21,41 @@
   const systemBadge = document.getElementById('system-badge');
   const systemStatusText = document.getElementById('system-status-text');
 
+  // Ingestion & Config Overrides
+  const assetFileInput = document.getElementById('asset-file-input');
+  const btnChooseFiles = document.getElementById('btn-choose-files');
+  const uploadStatusText = document.getElementById('upload-status-text');
+  const uploadedFilesList = document.getElementById('uploaded-files-list');
+  const inputFolderPath = document.getElementById('input-folder-path');
+
+  const overrideGridLayout = document.getElementById('override-grid-layout');
+  const overrideVideoGen = document.getElementById('override-video-gen');
+  const overrideVideoRes = document.getElementById('override-video-res');
+  const overrideLiveliness = document.getElementById('override-liveliness');
+  const overrideBatchApi = document.getElementById('override-batch-api');
+  const overrideSam = document.getElementById('override-sam');
+  const overrideBgm = document.getElementById('override-bgm');
+
+  // Metadata Bar
   const metaBar = document.getElementById('run-meta-bar');
   const metaRunId = document.getElementById('meta-run-id');
   const metaFolderName = document.getElementById('meta-folder-name');
   const metaAssetCount = document.getElementById('meta-asset-count');
+  const btnMetaCost = document.getElementById('btn-meta-cost');
 
+  // HITL Panel
   const hitlPanel = document.getElementById('hitl-panel');
   const hitlPromptText = document.getElementById('hitl-prompt-text');
+  const hitlRevisionBadge = document.getElementById('hitl-revision-badge');
+  const clarifyingSection = document.getElementById('clarifying-questions-section');
+  const clarifyingList = document.getElementById('clarifying-questions-list');
+  const assetPlanSection = document.getElementById('asset-plan-section');
+  const assetPlanCounts = document.getElementById('asset-plan-counts');
+  const assetPlanLocal = document.getElementById('asset-plan-local');
+  const assetPlanWeb = document.getElementById('asset-plan-web');
   const screenplayContainer = document.getElementById('screenplay-container');
+  const hitlRevisionInput = document.getElementById('hitl-revision-input');
+  const btnRequestRevision = document.getElementById('btn-request-revision');
   const hitlFeedbackInput = document.getElementById('hitl-feedback-input');
   const btnApproveScreenplay = document.getElementById('btn-approve-screenplay');
   const btnCancelRun = document.getElementById('btn-cancel-run');
@@ -33,7 +65,7 @@
   const partsCardsContainer = document.getElementById('parts-cards-container');
   const partsOverallBadge = document.getElementById('parts-overall-badge');
 
-  // Live Working Output Player (Handles both Video and Image)
+  // Live Working Output Player
   const liveVideoPlayer = document.getElementById('live-video-player');
   const liveVideoSource = document.getElementById('live-video-source');
   const liveImagePlayer = document.getElementById('live-image-player');
@@ -43,18 +75,20 @@
   const liveOverlayDot = document.getElementById('live-overlay-dot');
   const liveOverlayText = document.getElementById('live-overlay-text');
 
+  // Terminal & Tabs
   const terminalLogs = document.getElementById('terminal-logs');
   const btnClearLogs = document.getElementById('btn-clear-logs');
-
   const tabButtons = document.querySelectorAll('.tab-btn');
   const tabPanes = document.querySelectorAll('.tab-pane');
 
+  // Master Showcase & Galleries
   const masterShowcase = document.getElementById('master-showcase');
   const masterEmpty = document.getElementById('master-empty');
   const finalMasterPlayer = document.getElementById('final-master-player');
   const finalMasterSource = document.getElementById('final-master-source');
   const masterMeta = document.getElementById('master-meta');
   const btnDownloadMaster = document.getElementById('btn-download-master');
+  const btnTranslateCurrent = document.getElementById('btn-translate-current');
 
   const partMastersGrid = document.getElementById('part-masters-grid');
   const subscenesGrid = document.getElementById('subscenes-grid');
@@ -69,44 +103,100 @@
   const badgeRefs = document.getElementById('badge-refs');
   const badgeDump = document.getElementById('badge-dump');
 
+  // Translation Tab
+  const translateRunSelect = document.getElementById('translate-run-select');
+  const btnRefreshTranslateRuns = document.getElementById('btn-refresh-translate-runs');
+  const translateLanguageInput = document.getElementById('translate-language-input');
+  const translateVideoPath = document.getElementById('translate-video-path');
+  const translateVoiceInput = document.getElementById('translate-voice-input');
+  const translateBurnSubtitles = document.getElementById('translate-burn-subtitles');
+  const btnStartTranslate = document.getElementById('btn-start-translate');
+  const translateStatusMsg = document.getElementById('translate-status-msg');
+  const translateResultBox = document.getElementById('translate-result-box');
+
+  // Cost Drawer & Budget Widget
+  const btnOpenCostDrawer = document.getElementById('btn-open-cost-drawer');
+  const btnWidgetCostDrawer = document.getElementById('btn-widget-cost-drawer');
+  const costDrawerOverlay = document.getElementById('cost-drawer-overlay');
+  const btnCloseCostDrawer = document.getElementById('btn-close-cost-drawer');
+  const btnRefreshCost = document.getElementById('btn-refresh-cost');
+  const costDrawerSubtitle = document.getElementById('cost-drawer-subtitle');
+  const costDrawerBody = document.getElementById('cost-drawer-body');
+
+  const budgetTokens = document.getElementById('budget-tokens');
+  const budgetImages = document.getElementById('budget-images');
+  const budgetUsdMin = document.getElementById('budget-usd-min');
+  const budgetTotal = document.getElementById('budget-total');
+
+  // Modals
   const historyModal = document.getElementById('history-modal');
   const btnOpenHistory = document.getElementById('btn-open-history');
   const btnCloseHistory = document.getElementById('btn-close-history');
   const historyFoldersList = document.getElementById('history-folders-list');
+  const historyDetailPanel = document.getElementById('history-detail-panel');
 
   const lightboxModal = document.getElementById('lightbox-modal');
   const btnCloseLightbox = document.getElementById('btn-close-lightbox');
   const lightboxBody = document.getElementById('lightbox-body');
 
-  // Budget
-  const budgetTokens = document.getElementById('budget-tokens');
-  const budgetImages = document.getElementById('budget-images');
-  const budgetVeo = document.getElementById('budget-veo');
-  const budgetTotal = document.getElementById('budget-total');
-
   // -------------------------------------------------------------------------
-  // Initialization & Setup
+  // Initialization
   // -------------------------------------------------------------------------
   function init() {
     setupPromptChips();
     setupTabSwitching();
     setupEventListeners();
     fetchConfig();
+    populateTranslationRunOptions();
   }
 
   async function fetchConfig() {
     try {
       const res = await fetch('/api/config');
-      if (res.ok) {
-        const data = await res.json();
-        const pill = document.getElementById('config-pill');
-        if (pill) {
-          pill.textContent = `${data.output_width}x${data.output_height} | Veo: ${data.enable_veo ? 'ON' : 'OFF'} | SAM 3: ${data.enable_sam ? 'ON' : 'OFF'}`;
-        }
+      if (!res.ok) return;
+      const data = await res.json();
+
+      if (overrideGridLayout && ['2x2', '3x2', '3x3'].includes(data.grid_layout)) {
+        overrideGridLayout.value = data.grid_layout;
       }
+      if (overrideVideoGen) {
+        overrideVideoGen.checked = data.enable_video_gen !== false;
+        overrideVideoRes.disabled = !overrideVideoGen.checked;
+      }
+      if (overrideVideoRes && (data.video_resolution === '360p' || data.video_resolution === '720p')) {
+        overrideVideoRes.value = data.video_resolution;
+      }
+      if (overrideLiveliness) overrideLiveliness.checked = data.enable_liveliness !== false;
+      if (overrideBatchApi) overrideBatchApi.checked = Boolean(data.batch_api_mode);
+      if (overrideSam) overrideSam.checked = data.enable_sam !== false;
+      if (overrideBgm) overrideBgm.checked = Boolean(data.enable_bgm);
+
+      updateConfigPill(data);
     } catch (e) {
       console.warn('Could not fetch config:', e);
     }
+  }
+
+  function updateConfigPill(data) {
+    const pill = document.getElementById('config-pill');
+    if (!pill) return;
+    const gridLayout = overrideGridLayout ? overrideGridLayout.value : ((data && data.grid_layout) || '2x2');
+    const vidOn = overrideVideoGen ? overrideVideoGen.checked : (data ? data.enable_video_gen !== false : true);
+    const vidRes = overrideVideoRes ? overrideVideoRes.value : ((data && data.video_resolution) || '360p');
+    const liveOn = overrideLiveliness ? overrideLiveliness.checked : (data ? data.enable_liveliness !== false : true);
+    const samOn = overrideSam ? overrideSam.checked : true;
+    const bgmOn = overrideBgm ? overrideBgm.checked : false;
+    const batchOn = overrideBatchApi ? overrideBatchApi.checked : false;
+    const parts = [
+      `${(data && data.output_width) || 1280}x${(data && data.output_height) || 720}`,
+      `Grid: ${gridLayout}`,
+      `Video: ${vidOn ? 'ON (' + vidRes + ')' : 'OFF'}`,
+      `Canvas 2D: ${liveOn ? 'ON' : 'OFF'}`,
+      `SAM 3: ${samOn ? 'ON' : 'OFF'}`,
+    ];
+    if (bgmOn) parts.push('BGM: ON');
+    if (batchOn) parts.push('Batch: ON');
+    pill.textContent = parts.join(' | ');
   }
 
   function setupPromptChips() {
@@ -123,6 +213,9 @@
       btn.addEventListener('click', () => {
         const targetTab = btn.getAttribute('data-tab');
         setActiveTab(targetTab);
+        if (targetTab === 'translate') {
+          populateTranslationRunOptions();
+        }
       });
     });
   }
@@ -137,10 +230,45 @@
 
   function setupEventListeners() {
     btnStart.addEventListener('click', handleStartProduction);
+    btnRequestRevision.addEventListener('click', handleRequestRevision);
     btnApproveScreenplay.addEventListener('click', handleApproveScreenplay);
     btnCancelRun.addEventListener('click', handleCancelRun);
     btnClearLogs.addEventListener('click', () => { terminalLogs.innerHTML = ''; });
 
+    // Multi-file upload
+    btnChooseFiles.addEventListener('click', () => assetFileInput.click());
+    assetFileInput.addEventListener('change', handleFileUpload);
+
+    // Config override interactions
+    if (overrideVideoGen) {
+      overrideVideoGen.addEventListener('change', () => {
+        overrideVideoRes.disabled = !overrideVideoGen.checked;
+        updateConfigPill();
+      });
+    }
+    [overrideGridLayout, overrideVideoRes, overrideLiveliness, overrideBatchApi, overrideSam, overrideBgm].forEach(el => {
+      if (el) el.addEventListener('change', () => updateConfigPill());
+    });
+
+    // Cost Breakdown Drawer
+    btnOpenCostDrawer.addEventListener('click', () => openCostDrawer(currentRunId || inspectedCostTarget));
+    btnWidgetCostDrawer.addEventListener('click', () => openCostDrawer(currentRunId || inspectedCostTarget));
+    if (btnMetaCost) {
+      btnMetaCost.addEventListener('click', () => openCostDrawer(currentRunId));
+    }
+    btnCloseCostDrawer.addEventListener('click', () => { costDrawerOverlay.style.display = 'none'; });
+    btnRefreshCost.addEventListener('click', () => loadCostBreakdown(inspectedCostTarget || currentRunId));
+
+    // Translation Tab
+    btnRefreshTranslateRuns.addEventListener('click', populateTranslationRunOptions);
+    btnStartTranslate.addEventListener('click', handleTranslateVideo);
+    if (btnTranslateCurrent) {
+      btnTranslateCurrent.addEventListener('click', () => {
+        openTranslateForFolder(currentFolderName || currentRunId);
+      });
+    }
+
+    // History & Lightbox Modals
     btnOpenHistory.addEventListener('click', openHistoryModal);
     btnCloseHistory.addEventListener('click', () => { historyModal.style.display = 'none'; });
     btnCloseLightbox.addEventListener('click', () => { lightboxModal.style.display = 'none'; });
@@ -148,6 +276,58 @@
     window.addEventListener('click', (e) => {
       if (e.target === historyModal) historyModal.style.display = 'none';
       if (e.target === lightboxModal) lightboxModal.style.display = 'none';
+      if (e.target === costDrawerOverlay) costDrawerOverlay.style.display = 'none';
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Multi-File Upload
+  // -------------------------------------------------------------------------
+  async function handleFileUpload(e) {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+
+    const formData = new FormData();
+    files.forEach(f => formData.append('files', f));
+    uploadStatusText.textContent = `Uploading ${files.length} file(s)...`;
+
+    try {
+      const res = await fetch('/api/uploads', {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Upload failed.');
+
+      stagedUploadSessionId = data.upload_session_id;
+      stagedUploadedFiles = stagedUploadedFiles.concat(data.files || []);
+      renderUploadedFileChips();
+      uploadStatusText.textContent = `${stagedUploadedFiles.length} file(s) ready`;
+      appendLog(`Uploaded ${data.files.length} asset file(s) for ingestion.`, 'User', 'success');
+    } catch (err) {
+      uploadStatusText.textContent = `Upload error: ${err.message}`;
+      appendLog(`File upload failed: ${err.message}`, 'System', 'error');
+    } finally {
+      assetFileInput.value = '';
+    }
+  }
+
+  function renderUploadedFileChips() {
+    uploadedFilesList.innerHTML = '';
+    stagedUploadedFiles.forEach((f, idx) => {
+      const chip = document.createElement('span');
+      chip.className = 'file-chip';
+      const icon = f.modality === 'audio' ? '🎵' : f.modality === 'image' ? '🖼️' : f.modality === 'video' ? '🎬' : '📄';
+      chip.innerHTML = `${icon} ${escapeHtml(f.original_name || f.saved_name)} <button type="button" title="Remove">&times;</button>`;
+      chip.querySelector('button').addEventListener('click', () => {
+        stagedUploadedFiles.splice(idx, 1);
+        if (!stagedUploadedFiles.length) {
+          stagedUploadSessionId = null;
+        }
+        renderUploadedFileChips();
+        uploadStatusText.textContent = stagedUploadedFiles.length ? `${stagedUploadedFiles.length} file(s) ready` : 'No files attached';
+      });
+      uploadedFilesList.appendChild(chip);
     });
   }
 
@@ -163,6 +343,7 @@
         el.classList.add('done');
       } else if (i === stepIndex) {
         if (state === 'waiting') el.classList.add('waiting');
+        else if (state === 'done') el.classList.add('done');
         else el.classList.add('active');
       }
     }
@@ -179,11 +360,21 @@
         updateStepper(1, 'active');
         btnStart.disabled = true;
         break;
+      case 'REVISING':
+        systemBadge.classList.add('badge-planning');
+        text = 'Revising Plan';
+        updateStepper(2, 'active');
+        btnStart.disabled = true;
+        btnRequestRevision.disabled = true;
+        btnApproveScreenplay.disabled = true;
+        break;
       case 'AWAITING_APPROVAL':
         systemBadge.classList.add('badge-hitl');
         text = 'Waiting for Review';
         updateStepper(2, 'waiting');
         btnStart.disabled = true;
+        btnRequestRevision.disabled = false;
+        btnApproveScreenplay.disabled = false;
         break;
       case 'PRODUCING_VIDEO':
         systemBadge.classList.add('badge-producing');
@@ -216,31 +407,49 @@
   }
 
   // -------------------------------------------------------------------------
-  // API Actions
+  // Run Production, Multi-Turn Revision & Approval Actions
   // -------------------------------------------------------------------------
+  function collectConfigOverrides() {
+    return {
+      grid_layout: (overrideGridLayout && overrideGridLayout.value) || '2x2',
+      enable_video_gen: overrideVideoGen ? Boolean(overrideVideoGen.checked) : true,
+      video_resolution: (overrideVideoRes && overrideVideoRes.value) || '360p',
+      enable_liveliness: overrideLiveliness ? Boolean(overrideLiveliness.checked) : true,
+      batch_api_mode: Boolean(overrideBatchApi && overrideBatchApi.checked),
+      enable_sam: overrideSam ? Boolean(overrideSam.checked) : true,
+      enable_bgm: Boolean(overrideBgm && overrideBgm.checked),
+    };
+  }
+
   async function handleStartProduction() {
     const topic = promptInput.value.trim();
-    if (!topic) {
-      alert('Please enter a video topic or script to produce.');
+    const folderVal = inputFolderPath ? inputFolderPath.value.trim() : '';
+    if (!topic && !folderVal && !stagedUploadedFiles.length) {
+      alert('Please enter a video topic, attach files, or provide a local asset folder.');
       promptInput.focus();
       return;
     }
 
     const verbatim = modeSelect.value === 'verbatim';
-
     btnStart.disabled = true;
     setSystemStatus('PLANNING');
     resetRunUI();
 
     try {
+      const payload = {
+        topic: topic,
+        verbatim_mode: verbatim,
+        requested_parts: null,
+        input_folder: folderVal || null,
+        uploaded_files: stagedUploadedFiles.length ? stagedUploadedFiles.map(f => f.path) : null,
+        upload_session_id: stagedUploadedFiles.length ? stagedUploadSessionId : null,
+        config_overrides: collectConfigOverrides(),
+      };
+
       const res = await fetch('/api/runs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topic: topic,
-          verbatim_mode: verbatim,
-          requested_parts: null
-        })
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
@@ -250,17 +459,17 @@
 
       const data = await res.json();
       currentRunId = data.run_id;
+      currentFolderName = data.folder_name;
+      inspectedCostTarget = currentRunId;
 
       metaBar.style.display = 'flex';
       metaRunId.textContent = currentRunId;
       metaFolderName.textContent = data.folder_name;
 
       appendLog(`Run initialized: ${currentRunId}`, 'System', 'success');
-      appendLog(`Output folder: ${data.output_dir}`, 'System', 'info');
+      appendLog(`Per-run folder: ${data.output_dir}`, 'System', 'info');
 
-      // Connect SSE
       connectEventStream(currentRunId);
-
     } catch (e) {
       alert('Error starting production: ' + e.message);
       setSystemStatus('FAILED');
@@ -268,13 +477,63 @@
     }
   }
 
+  function collectClarifyingAnswers() {
+    const answers = {};
+    if (!clarifyingList) return answers;
+    clarifyingList.querySelectorAll('input[data-question-id]').forEach(inp => {
+      const qId = inp.getAttribute('data-question-id');
+      const val = inp.value.trim();
+      if (qId && val) {
+        answers[qId] = val;
+      }
+    });
+    return answers;
+  }
+
+  async function handleRequestRevision() {
+    if (!currentRunId) return;
+
+    const feedback = hitlRevisionInput.value.trim();
+    const answers = collectClarifyingAnswers();
+    const editedScript = collectScreenplayEdits();
+
+    if (!feedback && !Object.keys(answers).length) {
+      alert('Please enter revision instructions or answer a clarifying question before requesting a revision.');
+      hitlRevisionInput.focus();
+      return;
+    }
+
+    btnRequestRevision.disabled = true;
+    btnApproveScreenplay.disabled = true;
+    setSystemStatus('REVISING');
+
+    try {
+      const res = await fetch(`/api/runs/${currentRunId}/revise`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          feedback: feedback,
+          answers: answers,
+          screenplay: editedScript,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Revision request failed.');
+
+      hitlRevisionInput.value = '';
+      appendLog(`Sent revision round #${data.revision_round} feedback to Story Architect.`, 'User', 'info');
+    } catch (e) {
+      alert('Revision error: ' + e.message);
+      setSystemStatus('AWAITING_APPROVAL');
+    }
+  }
+
   async function handleApproveScreenplay() {
     if (!currentRunId) return;
 
     btnApproveScreenplay.disabled = true;
+    btnRequestRevision.disabled = true;
     const approvalText = hitlFeedbackInput.value.trim() || 'Approved. Proceed with video production and assembly.';
-
-    // Collect any inline edits to narration
     const editedScript = collectScreenplayEdits();
 
     try {
@@ -283,8 +542,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           approval_text: approvalText,
-          screenplay: editedScript
-        })
+          screenplay: editedScript,
+        }),
       });
 
       if (!res.ok) {
@@ -294,17 +553,16 @@
 
       hitlPanel.style.display = 'none';
       setSystemStatus('PRODUCING_VIDEO');
-      appendLog(`Screenplay approved by human director. Rendering begins.`, 'User', 'success');
-
+      appendLog('Screenplay approved by human director. Rendering begins.', 'User', 'success');
     } catch (e) {
       alert('Approval error: ' + e.message);
       btnApproveScreenplay.disabled = false;
+      btnRequestRevision.disabled = false;
     }
   }
 
   function collectScreenplayEdits() {
     if (!activeScreenplay || !activeScreenplay.length) return null;
-
     const cloned = JSON.parse(JSON.stringify(activeScreenplay));
     cloned.forEach((part, pIdx) => {
       (part.subscenes || []).forEach((sub, sIdx) => {
@@ -346,7 +604,7 @@
       if (data.status) setSystemStatus(data.status);
       if (data.cost_metrics) updateBudgetDisplay(data.cost_metrics);
       if (data.cost_summary) updateBudgetDisplay(data.cost_summary);
-      if (data.parts_status) renderAllPartsStatus(data.parts_status, data.requested_parts);
+      if (data.parts_status) renderAllPartsStatus(data.parts_status, data.effective_total_parts || data.requested_parts);
     });
 
     eventSource.addEventListener('log', (e) => {
@@ -373,7 +631,6 @@
       updateLiveSpotlight(update);
     });
 
-    // Requirement: Show folder structure / state / intermediate output after every part completes
     eventSource.addEventListener('part_completed', (e) => {
       const data = JSON.parse(e.data);
       if (data.cost_metrics) updateBudgetDisplay(data.cost_metrics);
@@ -389,7 +646,8 @@
     eventSource.addEventListener('status_change', (e) => {
       const data = JSON.parse(e.data);
       setSystemStatus(data.status);
-      if (data.cost_metrics) updateBudgetDisplay(data.cost_metrics);
+      if (data.cost_report) updateBudgetDisplay(data.cost_report);
+      else if (data.cost_metrics) updateBudgetDisplay(data.cost_metrics);
       if (data.cost_summary) updateBudgetDisplay(data.cost_summary);
     });
 
@@ -399,17 +657,61 @@
   }
 
   // -------------------------------------------------------------------------
-  // HITL Review Gate UI
+  // HITL Plan Review Gate UI (Clarifying Questions + Local vs Web + Screenplay)
   // -------------------------------------------------------------------------
   function showHitlReviewGate(data) {
     setSystemStatus('AWAITING_APPROVAL');
     hitlPanel.style.display = 'block';
     btnApproveScreenplay.disabled = false;
+    btnRequestRevision.disabled = false;
+
+    const roundNum = data.revision_round || 1;
+    if (hitlRevisionBadge) {
+      hitlRevisionBadge.textContent = roundNum <= 1 ? 'Draft v1' : `Revision #${roundNum}`;
+    }
 
     if (data.prompt_message) {
       hitlPromptText.textContent = data.prompt_message;
     }
 
+    // 1. Clarifying Questions
+    activeClarifyingQuestions = data.clarifying_questions || [];
+    if (activeClarifyingQuestions.length > 0) {
+      clarifyingSection.style.display = 'block';
+      clarifyingList.innerHTML = '';
+      activeClarifyingQuestions.forEach((q, idx) => {
+        const qId = q.id || `q_${idx + 1}`;
+        const item = document.createElement('div');
+        item.className = 'question-item';
+        item.innerHTML = `
+          <div class="question-label">${idx + 1}. ${escapeHtml(q.question)}</div>
+          <input type="text" class="text-input" data-question-id="${escapeHtml(qId)}" value="${escapeHtml(q.default || '')}" placeholder="Type your answer...">
+        `;
+        clarifyingList.appendChild(item);
+      });
+    } else {
+      clarifyingSection.style.display = 'none';
+      clarifyingList.innerHTML = '';
+    }
+
+    // 2. Local vs Web Asset Plan
+    const plan = data.asset_plan || { local_assets: [], web_references: [] };
+    const localItems = plan.local_assets || [];
+    const webItems = plan.web_references || [];
+    if (localItems.length > 0 || webItems.length > 0) {
+      assetPlanSection.style.display = 'block';
+      assetPlanCounts.textContent = `${localItems.length} Local • ${webItems.length} Web`;
+      assetPlanLocal.innerHTML = localItems.length
+        ? localItems.map(a => `<span class="plan-pill plan-pill-local">📁 ${escapeHtml(a.name || a.path)} <small>(${escapeHtml(a.modality || 'asset')})</small></span>`).join('')
+        : '<span style="font-size: 0.75rem; color: var(--text-dim);">No local assets attached</span>';
+      assetPlanWeb.innerHTML = webItems.length
+        ? webItems.map(w => `<span class="plan-pill plan-pill-web">🌐 P${w.part_number || '?'}: ${escapeHtml(w.query)}</span>`).join('')
+        : '<span style="font-size: 0.75rem; color: var(--text-dim);">No web reference searches planned</span>';
+    } else {
+      assetPlanSection.style.display = 'none';
+    }
+
+    // 3. Structured Screenplay Overview
     screenplayContainer.innerHTML = '';
     activeScreenplay = data.screenplay || [];
 
@@ -422,13 +724,16 @@
       const partCard = document.createElement('div');
       partCard.className = 'part-card';
 
-      const queries = (part.search_queries || []).map(q => 
-        `<span class="badge badge-idle" style="font-size: 0.7rem; margin-right: 0.3rem;">👤 ${escapeHtml(q)}</span>`
+      const queries = (part.search_queries || []).map(q =>
+        `<span class="badge badge-idle" style="font-size: 0.7rem; margin-right: 0.3rem;">🌐 ${escapeHtml(q)}</span>`
+      ).join('');
+      const localRefs = (part.local_asset_refs || []).map(r =>
+        `<span class="badge badge-completed" style="font-size: 0.7rem; margin-right: 0.3rem;">📁 ${escapeHtml(r)}</span>`
       ).join('');
 
       let subscenesHtml = '';
       (part.subscenes || []).forEach((sub, sIdx) => {
-        const veoBadge = sub.is_veo_candidate ? '<span class="veo-tag">✨ Veo 8s Motion Clip</span>' : '';
+        const veoBadge = sub.is_veo_candidate ? '<span class="veo-tag">✨ AI Motion Clip</span>' : '';
         subscenesHtml += `
           <div class="subscene-row">
             <span class="subscene-badge">${part.part_number}.${sub.subscene_number}</span>
@@ -444,19 +749,18 @@
       partCard.innerHTML = `
         <div class="part-card-title">Part ${part.part_number}: ${escapeHtml(part.title || '')}</div>
         <div class="part-card-synopsis">${escapeHtml(part.synopsis || '')}</div>
-        ${queries ? `<div style="margin-bottom: 0.6rem;">${queries}</div>` : ''}
+        ${(queries || localRefs) ? `<div style="margin-bottom: 0.6rem;">${localRefs}${queries}</div>` : ''}
         <div class="subscenes-list">${subscenesHtml}</div>
       `;
 
       screenplayContainer.appendChild(partCard);
     });
 
-    // Smooth scroll to HITL Panel
     hitlPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
   // -------------------------------------------------------------------------
-  // Episodic Parts & Intermediate Outputs UI
+  // Episodic Parts & Live Spotlight
   // -------------------------------------------------------------------------
   function renderAllPartsStatus(partsStatusDict, totalParts) {
     if (!partsStatusDict || !Object.keys(partsStatusDict).length) return;
@@ -464,21 +768,20 @@
 
     partsCardsContainer.innerHTML = '';
     const partNums = Object.keys(partsStatusDict).map(Number).sort((a, b) => a - b);
-    partsOverallBadge.textContent = `${partNums.length} / ${totalParts || 3} Parts Completed`;
+    const denom = totalParts || partNums.length;
+    partsOverallBadge.textContent = `${partNums.length} / ${denom} Parts Completed`;
     partsOverallBadge.className = 'badge badge-completed';
 
-    partNums.forEach(pNum => {
-      const summary = partsStatusDict[pNum];
-      renderPartCard(pNum, totalParts, summary);
-    });
+    partNums.forEach(pNum => renderPartCard(pNum, denom, partsStatusDict[pNum]));
   }
 
   function handlePartCompleted(partNum, totalParts, partSummary) {
     partsSection.style.display = 'block';
-    partsOverallBadge.textContent = `${partNum} / ${totalParts || 3} Parts Completed`;
+    const denom = totalParts || partNum;
+    partsOverallBadge.textContent = `${partNum} / ${denom} Parts Completed`;
     partsOverallBadge.className = 'badge badge-completed';
 
-    renderPartCard(partNum, totalParts, partSummary);
+    renderPartCard(partNum, denom, partSummary);
     appendLog(`Part #${partNum} Intermediate Outputs verified on disk: ${partSummary.summary}`, 'Director', 'success');
   }
 
@@ -492,8 +795,6 @@
     }
 
     let chipsHtml = '';
-
-    // 1. Comic Grid Chip
     if (partSummary.grid_image && partSummary.grid_image.url) {
       chipsHtml += `
         <div class="intermediate-output-chip" onclick="window.openLightboxImage('${partSummary.grid_image.url}')">
@@ -502,39 +803,31 @@
         </div>
       `;
     }
-
-    // 2. Panels Chip
     if (partSummary.panels_count > 0) {
       chipsHtml += `
         <div class="intermediate-output-chip" onclick="window.switchTab('grids_panels')">
-          <span>🧩 ${partSummary.panels_count}/6 Panels Sliced</span>
+          <span>🧩 ${partSummary.panels_count} Panels Sliced</span>
         </div>
       `;
     }
-
-    // 3. Subscenes Chip
     if (partSummary.subscenes_count > 0) {
       chipsHtml += `
         <div class="intermediate-output-chip" onclick="window.switchTab('subscenes')">
-          <span>🎥 ${partSummary.subscenes_count}/6 Subscenes Done</span>
+          <span>🎥 ${partSummary.subscenes_count} Subscenes Done</span>
         </div>
       `;
     }
-
-    // 4. Part Master Video Chip
     if (partSummary.part_master && partSummary.part_master.url) {
       chipsHtml += `
         <div class="intermediate-output-chip" onclick="window.openLightboxVideo('${partSummary.part_master.url}')">
-          <span>🎞️ Part Master (${partSummary.part_master.duration.toFixed(1)}s) ▶</span>
+          <span>🎞️ Part Master (${Number(partSummary.part_master.duration || 0).toFixed(1)}s) ▶</span>
         </div>
       `;
     }
 
     card.innerHTML = `
       <div class="part-progress-header">
-        <div class="part-progress-title">
-          <span>Part ${partNum}: ${escapeHtml(partSummary.title || '')}</span>
-        </div>
+        <div class="part-progress-title"><span>Part ${partNum}: ${escapeHtml(partSummary.title || '')}</span></div>
         <span class="badge badge-completed">✅ Part ${partNum} Complete 100%</span>
       </div>
       <div style="font-size: 0.8rem; color: var(--text-muted);">${escapeHtml(partSummary.summary || '')}</div>
@@ -545,9 +838,6 @@
     `;
   }
 
-  // -------------------------------------------------------------------------
-  // Live Working Scene Spotlight (Handles both LIVE IMAGES & LIVE VIDEOS)
-  // -------------------------------------------------------------------------
   function updateLiveSpotlight(update) {
     const asset = update.asset;
     if (!asset || !asset.url) return;
@@ -558,7 +848,6 @@
       /\.(png|jpg|jpeg|webp)$/i.test(asset.filename || '');
 
     if (isImage) {
-      // Switch player to image mode
       liveVideoPlayer.pause();
       liveVideoPlayer.style.display = 'none';
       liveImagePlayer.style.display = 'block';
@@ -566,18 +855,12 @@
 
       if (liveOverlayDot) liveOverlayDot.style.background = 'var(--accent-cyan)';
       liveOverlayText.textContent = asset.label || 'Live Image';
-
       liveSceneTag.className = 'badge badge-planning';
       liveSceneTag.textContent = asset.label || 'Working Image';
-
-      liveSceneCaption.innerHTML = `
-        <strong>${escapeHtml(asset.label)}</strong> — High-res visual asset created on disk (${((asset.size_bytes || 0) / 1024).toFixed(1)} KB).
-      `;
+      liveSceneCaption.innerHTML = `<strong>${escapeHtml(asset.label)}</strong> — Visual asset created on disk (${((asset.size_bytes || 0) / 1024).toFixed(1)} KB).`;
     } else {
-      // Switch player to video mode
       liveImagePlayer.style.display = 'none';
       liveVideoPlayer.style.display = 'block';
-
       if (liveVideoSource.src !== asset.url) {
         liveVideoSource.src = asset.url;
         liveVideoPlayer.load();
@@ -586,29 +869,275 @@
 
       if (liveOverlayDot) liveOverlayDot.style.background = 'var(--accent-rose)';
       liveOverlayText.textContent = asset.label || 'Live Video';
-
       liveSceneTag.className = 'badge badge-producing';
       liveSceneTag.textContent = asset.label || 'Working Scene';
-
-      liveSceneCaption.innerHTML = `
-        <strong>${escapeHtml(asset.label)}</strong> — Native 720p H.264 video rendered &amp; verified on disk.
-      `;
+      liveSceneCaption.innerHTML = `<strong>${escapeHtml(asset.label)}</strong> — Native 720p H.264 video rendered &amp; verified on disk.`;
     }
   }
 
   function showMasterMovieShowcase(asset) {
     masterEmpty.style.display = 'none';
     masterShowcase.style.display = 'block';
-
     finalMasterSource.src = asset.url;
     finalMasterPlayer.load();
     btnDownloadMaster.href = asset.url;
     btnDownloadMaster.setAttribute('download', asset.filename || 'movie_master.mp4');
-
     masterMeta.textContent = `File: ${asset.filename} | Native 1280x720 H.264`;
-
-    // Auto-switch to Final Movie Tab
     setActiveTab('final_movie');
+  }
+
+  // -------------------------------------------------------------------------
+  // Translation Tab Workflow
+  // -------------------------------------------------------------------------
+  async function populateTranslationRunOptions() {
+    if (!translateRunSelect) return;
+    try {
+      const res = await fetch('/api/history');
+      if (!res.ok) return;
+      const folders = await res.json();
+      const prevVal = translateRunSelect.value;
+
+      translateRunSelect.innerHTML = '<option value="">-- Select a run or use video path below --</option>';
+      (folders || []).forEach(f => {
+        if (!f.has_final_movie && !f.has_clean_master) return;
+        const opt = document.createElement('option');
+        opt.value = f.folder_name;
+        const tags = [];
+        if (f.has_clean_master) tags.push('Clean Master');
+        if (f.has_transcript) tags.push('0-Retranscribe Ready');
+        opt.textContent = `${f.folder_name}${tags.length ? ' [' + tags.join(', ') + ']' : ''}`;
+        translateRunSelect.appendChild(opt);
+      });
+      if (prevVal) translateRunSelect.value = prevVal;
+    } catch (e) {
+      console.warn('Could not load runs for translation:', e);
+    }
+  }
+
+  function openTranslateForFolder(folderName) {
+    historyModal.style.display = 'none';
+    setActiveTab('translate');
+    populateTranslationRunOptions().then(() => {
+      if (folderName && translateRunSelect) {
+        translateRunSelect.value = folderName;
+      }
+    });
+  }
+
+  async function handleTranslateVideo() {
+    const selectedFolder = translateRunSelect.value.trim();
+    const manualPath = translateVideoPath.value.trim();
+    const targetLang = translateLanguageInput.value.trim();
+    const voiceName = translateVoiceInput.value.trim();
+    const burnSubs = Boolean(translateBurnSubtitles.checked);
+
+    if (!selectedFolder && !manualPath) {
+      alert('Select an existing run folder or specify a video path to translate.');
+      return;
+    }
+    if (!targetLang) {
+      alert('Please specify a target language (e.g. Hindi, Marathi, Spanish).');
+      translateLanguageInput.focus();
+      return;
+    }
+
+    btnStartTranslate.disabled = true;
+    translateStatusMsg.textContent = `Starting translation to ${targetLang}...`;
+    translateResultBox.style.display = 'none';
+
+    try {
+      const res = await fetch('/api/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          folder_name: selectedFolder || null,
+          video_path: manualPath || null,
+          target_language: targetLang,
+          voice_name: voiceName || null,
+          burn_subtitles: burnSubs,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Translation failed.');
+
+      const reuseBadge = data.reused_transcript ? ' (Reused transcript.json — 0 re-transcription!)' : '';
+      translateStatusMsg.textContent = `Job ${data.job_id} queued${reuseBadge}`;
+      appendLog(`Translation started (${data.job_id}) -> ${targetLang}${reuseBadge}`, 'Translator', 'info');
+
+      pollTranslationJob(data.job_id);
+    } catch (e) {
+      translateStatusMsg.textContent = `Error: ${e.message}`;
+      btnStartTranslate.disabled = false;
+    }
+  }
+
+  async function pollTranslationJob(jobId) {
+    for (let attempt = 0; attempt < 180; attempt++) {
+      try {
+        const res = await fetch(`/api/translate/${jobId}`);
+        if (!res.ok) break;
+        const job = await res.json();
+
+        if (job.status === 'COMPLETED' || job.status === 'FAILED') {
+          renderTranslationResult(job);
+          btnStartTranslate.disabled = false;
+          return;
+        }
+        translateStatusMsg.textContent = `Translating to ${job.target_language}... (${job.status})`;
+      } catch (e) {
+        console.warn('Translation poll error:', e);
+      }
+      await new Promise(r => setTimeout(r, 1500));
+    }
+    btnStartTranslate.disabled = false;
+  }
+
+  function renderTranslationResult(job) {
+    translateResultBox.style.display = 'block';
+    if (job.status === 'FAILED') {
+      translateStatusMsg.textContent = 'Translation failed.';
+      translateResultBox.innerHTML = `
+        <div style="color: var(--accent-rose); font-weight: 600;">❌ Translation Failed (${escapeHtml(job.target_language)})</div>
+        <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 0.35rem;">${escapeHtml(job.error || 'Unknown error')}</div>
+      `;
+      return;
+    }
+
+    translateStatusMsg.textContent = `Translation to ${job.target_language} completed!`;
+    const videoHtml = job.output_video_url
+      ? `<video src="${job.output_video_url}" controls playsinline style="width: 100%; max-height: 360px; border-radius: 6px; margin-top: 0.75rem; background: #000;"></video>`
+      : '';
+    const dlVideo = job.output_video_url
+      ? `<a class="btn-secondary" href="${job.output_video_url}" download>⬇️ Download Video</a>`
+      : '';
+    const dlSrt = job.subtitles_url
+      ? `<a class="btn-secondary" href="${job.subtitles_url}" download>⬇️ Download Subtitles (.srt)</a>`
+      : '';
+
+    translateResultBox.innerHTML = `
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+        <div>
+          <strong style="color: var(--accent-emerald);">✅ Translated to ${escapeHtml(job.target_language)}</strong>
+          ${job.reused_transcript ? '<span class="badge badge-completed" style="margin-left: 0.5rem;">0 Re-Transcription Calls</span>' : ''}
+        </div>
+        <div style="display: flex; gap: 0.5rem;">${dlVideo}${dlSrt}</div>
+      </div>
+      ${job.notes ? `<div style="font-size: 0.78rem; color: var(--text-muted); margin-top: 0.4rem;">${escapeHtml(job.notes)}</div>` : ''}
+      ${videoHtml}
+    `;
+  }
+
+  // -------------------------------------------------------------------------
+  // Itemized Cost Breakdown Drawer
+  // -------------------------------------------------------------------------
+  function openCostDrawer(targetId) {
+    costDrawerOverlay.style.display = 'flex';
+    if (targetId) {
+      inspectedCostTarget = targetId;
+      loadCostBreakdown(targetId);
+    } else {
+      costDrawerSubtitle.textContent = 'No active run selected';
+      costDrawerBody.innerHTML = '<div style="color: var(--text-dim); padding: 1rem;">Start a production run or inspect a past run to view its itemized cost report.</div>';
+    }
+  }
+
+  async function loadCostBreakdown(targetId) {
+    if (!targetId) return;
+    costDrawerSubtitle.textContent = `Target: ${targetId}`;
+    costDrawerBody.innerHTML = '<div style="color: var(--text-dim); padding: 1rem;">Loading itemized cost breakdown...</div>';
+
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(targetId)}/cost`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Could not load cost breakdown.');
+      renderCostDrawer(data);
+      updateBudgetDisplay(data);
+    } catch (e) {
+      costDrawerBody.innerHTML = `<div style="color: var(--accent-rose); padding: 1rem;">${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  function renderCostDrawer(report) {
+    const totalUsd = Number(report.total_usd || 0);
+    const usdMin = Number(report.usd_per_minute || 0);
+    const durSec = Number(report.video_duration_seconds || 0);
+
+    const modalityRows = Object.entries(report.by_modality || {}).map(([mod, val]) => {
+      const cost = typeof val === 'object' ? Number(val.cost_usd || val.usd || 0) : Number(val || 0);
+      const detail = typeof val === 'object' ? formatModalityDetail(val) : '-';
+      return `<tr><td>${escapeHtml(mod)}</td><td>${escapeHtml(detail)}</td><td class="num">$${cost.toFixed(4)}</td></tr>`;
+    }).join('');
+
+    const agentRows = Object.entries(report.by_agent || {}).map(([ag, val]) => {
+      const cost = typeof val === 'object' ? Number(val.cost_usd || val.usd || 0) : Number(val || 0);
+      return `<tr><td>${escapeHtml(ag)}</td><td class="num">$${cost.toFixed(4)}</td></tr>`;
+    }).join('');
+
+    const sceneRows = Object.entries(report.by_scene || {}).map(([sc, val]) => {
+      const cost = typeof val === 'object' ? Number(val.cost_usd || val.usd || 0) : Number(val || 0);
+      return `<tr><td>${escapeHtml(sc)}</td><td class="num">$${cost.toFixed(4)}</td></tr>`;
+    }).join('');
+
+    costDrawerBody.innerHTML = `
+      <div class="cost-kpi-grid">
+        <div class="cost-kpi">
+          <div class="cost-kpi-label">Total USD</div>
+          <div class="cost-kpi-val">$${totalUsd.toFixed(4)}</div>
+        </div>
+        <div class="cost-kpi">
+          <div class="cost-kpi-label">USD / Min</div>
+          <div class="cost-kpi-val" style="color: var(--accent-cyan);">$${usdMin.toFixed(3)}</div>
+        </div>
+        <div class="cost-kpi">
+          <div class="cost-kpi-label">Duration</div>
+          <div class="cost-kpi-val" style="color: var(--text-main);">${durSec.toFixed(1)}s</div>
+        </div>
+      </div>
+
+      <div style="font-size: 0.74rem; color: var(--text-dim);">
+        Source: <code>${escapeHtml(report.source || 'live')}</code> &bull; Pricing: <code>${escapeHtml(report.pricing_source || 'snapshot')}</code>
+      </div>
+
+      <div>
+        <div class="cost-section-title">By Modality</div>
+        <table class="cost-table">
+          <thead><tr><th>Modality</th><th>Usage</th><th class="num">USD</th></tr></thead>
+          <tbody>${modalityRows || '<tr><td colspan="3" style="color: var(--text-dim);">No modality charges recorded yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div>
+        <div class="cost-section-title">By Agent</div>
+        <table class="cost-table">
+          <thead><tr><th>Agent</th><th class="num">USD</th></tr></thead>
+          <tbody>${agentRows || '<tr><td colspan="2" style="color: var(--text-dim);">No agent breakdown yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div>
+        <div class="cost-section-title">By Scene / Part</div>
+        <table class="cost-table">
+          <thead><tr><th>Scene</th><th class="num">USD</th></tr></thead>
+          <tbody>${sceneRows || '<tr><td colspan="2" style="color: var(--text-dim);">No per-scene breakdown yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function formatModalityDetail(obj) {
+    const bits = [];
+    const tokens = obj.total_tokens || ((obj.prompt_tokens || 0) + (obj.output_tokens || 0));
+    if (tokens) bits.push(`${Number(tokens).toLocaleString()} tok`);
+    if (obj.thoughts_tokens) bits.push(`${Number(obj.thoughts_tokens).toLocaleString()} thoughts`);
+    if (obj.images || obj.count) bits.push(`${obj.images || obj.count} calls`);
+    if (obj.tts_seconds) bits.push(`${obj.tts_seconds}s TTS`);
+    if (obj.transcribe_seconds) bits.push(`${obj.transcribe_seconds}s transcribe`);
+    if (obj.video_seconds) bits.push(`${obj.video_seconds}s video`);
+    if (obj.sam3_gpu_seconds) bits.push(`${obj.sam3_gpu_seconds}s GPU`);
+    if (obj.bgm_tracks) bits.push(`${obj.bgm_tracks} tracks`);
+    if (obj.seconds) bits.push(`${obj.seconds}s`);
+    if (obj.grounding_queries || obj.queries) bits.push(`${obj.grounding_queries || obj.queries} queries`);
+    return bits.join(', ') || '-';
   }
 
   // -------------------------------------------------------------------------
@@ -621,7 +1150,7 @@
     subscene: 0,
     part_master: 0,
     master_movie: 0,
-    total: 0
+    total: 0,
   };
 
   function handleNewAsset(asset) {
@@ -631,7 +1160,6 @@
     const cat = asset.category || 'other';
     if (assetCounters[cat] !== undefined) assetCounters[cat]++;
 
-    // Update badges
     badgeMaster.textContent = assetCounters.master_movie;
     badgeParts.textContent = assetCounters.part_master;
     badgeSubscenes.textContent = assetCounters.subscene;
@@ -639,7 +1167,6 @@
     badgeRefs.textContent = assetCounters.reference;
     badgeDump.textContent = assetCounters.total;
 
-    // Render into target gallery
     if (cat === 'master_movie') {
       showMasterMovieShowcase(asset);
     } else if (cat === 'part_master') {
@@ -652,7 +1179,6 @@
       renderReferenceCard(asset);
     }
 
-    // Always add to output dump list
     renderDumpEntry(asset);
   }
 
@@ -660,7 +1186,6 @@
     if (partMastersGrid.querySelector('.empty-notice') || assetCounters.part_master === 1) {
       partMastersGrid.innerHTML = '';
     }
-
     const card = document.createElement('div');
     card.className = 'asset-card';
     card.innerHTML = `
@@ -677,14 +1202,13 @@
     if (subscenesGrid.querySelector('.empty-notice') || assetCounters.subscene === 1) {
       subscenesGrid.innerHTML = '';
     }
-
     const card = document.createElement('div');
     card.className = 'asset-card';
     card.innerHTML = `
       <video class="asset-thumb" src="${asset.url}" controls playsinline preload="metadata"></video>
       <div class="asset-meta">
         <div class="asset-title">${escapeHtml(asset.label || asset.filename)}</div>
-        <div class="asset-sub">Subtitled 720p Scene</div>
+        <div class="asset-sub">720p Working Scene</div>
       </div>
     `;
     subscenesGrid.prepend(card);
@@ -694,21 +1218,18 @@
     if (gridsPanelsGrid.querySelector('.empty-notice') || (assetCounters.panel + assetCounters.grid) === 1) {
       gridsPanelsGrid.innerHTML = '';
     }
-
     const card = document.createElement('div');
     card.className = 'asset-card';
     card.innerHTML = `
       <img class="asset-thumb" src="${asset.url}" alt="${escapeHtml(asset.label)}" loading="lazy">
       <div class="asset-meta">
         <div class="asset-title">${escapeHtml(asset.label)}</div>
-        <div class="asset-sub">${asset.filename}</div>
+        <div class="asset-sub">${escapeHtml(asset.filename)}</div>
       </div>
     `;
-
     card.querySelector('img').addEventListener('click', () => {
       openLightbox(`<img src="${asset.url}" style="max-width: 100%; border-radius: 8px;">`);
     });
-
     gridsPanelsGrid.prepend(card);
   }
 
@@ -716,21 +1237,18 @@
     if (referencesGrid.querySelector('.empty-notice') || assetCounters.reference === 1) {
       referencesGrid.innerHTML = '';
     }
-
     const card = document.createElement('div');
     card.className = 'asset-card';
     card.innerHTML = `
       <img class="asset-thumb" src="${asset.url}" alt="${escapeHtml(asset.label)}" loading="lazy">
       <div class="asset-meta">
         <div class="asset-title">${escapeHtml(asset.label)}</div>
-        <div class="asset-sub">Character Portrait</div>
+        <div class="asset-sub">Visual Reference</div>
       </div>
     `;
-
     card.querySelector('img').addEventListener('click', () => {
       openLightbox(`<img src="${asset.url}" style="max-width: 100%; max-height: 80vh; border-radius: 8px;">`);
     });
-
     referencesGrid.prepend(card);
   }
 
@@ -738,7 +1256,6 @@
     if (folderDumpList.querySelector('.empty-notice') || assetCounters.total === 1) {
       folderDumpList.innerHTML = '';
     }
-
     const item = document.createElement('div');
     item.style.display = 'flex';
     item.style.justifyContent = 'space-between';
@@ -762,7 +1279,6 @@
     lightboxModal.style.display = 'flex';
   }
 
-  // Global helpers attached to window for inline onclick handlers
   window.openLightboxImage = function (url) {
     openLightbox(`<img src="${url}" style="max-width: 100%; max-height: 80vh; border-radius: 8px;">`);
   };
@@ -776,10 +1292,11 @@
   };
 
   // -------------------------------------------------------------------------
-  // Past Runs / History Modal
+  // Past Runs / Read-Only History Modal
   // -------------------------------------------------------------------------
   async function openHistoryModal() {
     historyModal.style.display = 'flex';
+    historyDetailPanel.style.display = 'none';
     historyFoldersList.innerHTML = '<div style="color: var(--text-dim); padding: 1rem;">Loading past runs...</div>';
 
     try {
@@ -795,36 +1312,74 @@
       historyFoldersList.innerHTML = '';
       data.forEach(item => {
         const card = document.createElement('div');
-        card.style.background = 'var(--bg-tertiary)';
-        card.style.border = '1px solid var(--border-color)';
-        card.style.borderRadius = '8px';
-        card.style.padding = '0.75rem 1rem';
-        card.style.display = 'flex';
-        card.style.justifyContent = 'space-between';
-        card.style.alignItems = 'center';
+        card.style.cssText = 'background: var(--bg-tertiary); border: 1px solid var(--border-color); border-radius: 8px; padding: 0.75rem 1rem; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;';
 
-        const finalBadge = item.has_final_movie ? '<span class="badge badge-completed">🎬 Movie Ready</span>' : '';
-        const playBtn = item.final_movie_url ? 
-          `<a href="${item.final_movie_url}" target="_blank" class="btn-secondary" style="font-size: 0.75rem;">▶ Watch</a>` : '';
+        const costPill = item.total_cost_usd !== null && item.total_cost_usd !== undefined
+          ? `<span class="badge badge-idle">$${Number(item.total_cost_usd).toFixed(3)}</span>`
+          : '';
+        const finalBadge = item.has_final_movie ? '<span class="badge badge-completed">🎬 Ready</span>' : '';
+        const playBtn = item.final_movie_url
+          ? `<a href="${item.final_movie_url}" target="_blank" class="btn-secondary" style="font-size: 0.75rem;">▶ Watch</a>`
+          : '';
 
         card.innerHTML = `
           <div>
             <div style="font-weight: 600; color: var(--text-main); font-family: var(--font-mono); font-size: 0.82rem;">${escapeHtml(item.folder_name)}</div>
             <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 0.2rem;">
               ${item.total_files} files &bull; ${item.parts_count} Part Masters &bull; ${item.grid_count} Grids
+              ${item.has_transcript ? ' &bull; 📝 Transcript' : ''}
             </div>
           </div>
-          <div style="display: flex; gap: 0.5rem; align-items: center;">
+          <div style="display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap;">
+            ${costPill}
             ${finalBadge}
+            <button type="button" class="btn-secondary btn-inspect-hist" style="font-size: 0.75rem;">🔍 Inspect</button>
+            <button type="button" class="btn-secondary btn-cost-hist" style="font-size: 0.75rem;">💰 Cost</button>
+            <button type="button" class="btn-secondary btn-tr-hist" style="font-size: 0.75rem;">🌐 Translate</button>
             ${playBtn}
           </div>
         `;
 
+        card.querySelector('.btn-inspect-hist').addEventListener('click', () => inspectHistoryFolder(item.folder_name));
+        card.querySelector('.btn-cost-hist').addEventListener('click', () => {
+          historyModal.style.display = 'none';
+          openCostDrawer(item.folder_name);
+        });
+        card.querySelector('.btn-tr-hist').addEventListener('click', () => openTranslateForFolder(item.folder_name));
+
         historyFoldersList.appendChild(card);
       });
-
     } catch (e) {
       historyFoldersList.innerHTML = `<div style="color: var(--accent-rose); padding: 1rem;">${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  async function inspectHistoryFolder(folderName) {
+    historyDetailPanel.style.display = 'block';
+    historyDetailPanel.innerHTML = '<div style="color: var(--text-dim);">Loading folder details (read-only)...</div>';
+    try {
+      const res = await fetch(`/api/history/${encodeURIComponent(folderName)}`);
+      const detail = await res.json();
+      if (!res.ok) throw new Error(detail.detail || 'Could not inspect folder.');
+
+      const assetItems = (detail.assets || []).slice(0, 25).map(a =>
+        `<div style="display:flex; justify-content:space-between; font-size:0.75rem; padding:0.25rem 0; border-bottom:1px solid var(--border-color);">
+          <a href="${a.url}" target="_blank" style="color:var(--accent-cyan); text-decoration:none;">${escapeHtml(a.filename)}</a>
+          <span style="color:var(--text-dim);">${escapeHtml(a.category)} &bull; ${((a.size_bytes || 0) / 1024).toFixed(1)} KB</span>
+        </div>`
+      ).join('');
+
+      historyDetailPanel.innerHTML = `
+        <h3 style="font-size: 0.95rem; margin-bottom: 0.5rem;">📁 ${escapeHtml(detail.folder_name)} (${detail.total_files} files)</h3>
+        <div style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.6rem;">
+          Clean Master: <strong>${detail.has_clean_master ? 'Yes' : 'No'}</strong> &bull;
+          Transcript: <strong>${detail.has_transcript ? 'Yes' : 'No'}</strong> &bull;
+          Languages: <strong>${(detail.languages_available || []).join(', ') || 'default'}</strong>
+        </div>
+        <div>${assetItems || '<div style="color:var(--text-dim);">No files.</div>'}</div>
+      `;
+    } catch (e) {
+      historyDetailPanel.innerHTML = `<div style="color: var(--accent-rose);">${escapeHtml(e.message)}</div>`;
     }
   }
 
@@ -847,32 +1402,48 @@
   function updateBudgetDisplay(data) {
     if (!data) return;
     if (typeof data === 'object') {
+      const llm = data.by_modality && (data.by_modality.llm || data.by_modality.llm_tokens);
+      const imgs = data.by_modality && (data.by_modality.image || data.by_modality.images);
+      const totals = data.totals || {};
+
       if (data.total_tokens !== undefined) {
-        budgetTokens.textContent = `${data.total_tokens.toLocaleString()} tokens`;
+        budgetTokens.textContent = `${Number(data.total_tokens).toLocaleString()} tokens`;
+      } else if (totals.total_tokens !== undefined) {
+        budgetTokens.textContent = `${Number(totals.total_tokens).toLocaleString()} tokens`;
+      } else if (llm && (llm.total_tokens || llm.prompt_tokens)) {
+        const tokSum = llm.total_tokens || ((llm.prompt_tokens || 0) + (llm.output_tokens || 0));
+        budgetTokens.textContent = `${Number(tokSum).toLocaleString()} tokens`;
       }
+
       if (data.images_generated !== undefined) {
-        budgetImages.textContent = `${data.images_generated} calls ($${(data.images_generated * 0.035).toFixed(2)})`;
+        budgetImages.textContent = `${data.images_generated} calls`;
+      } else if (totals.images_generated !== undefined) {
+        budgetImages.textContent = `${totals.images_generated} calls`;
+      } else if (imgs && (imgs.images !== undefined || imgs.count !== undefined)) {
+        const imgCount = imgs.images !== undefined ? imgs.images : imgs.count;
+        budgetImages.textContent = `${imgCount} calls ($${Number(imgs.cost_usd || 0).toFixed(2)})`;
       }
-      if (data.videos_generated !== undefined) {
-        budgetVeo.textContent = `${data.videos_generated} clips`;
+
+      if (data.usd_per_minute !== undefined && budgetUsdMin) {
+        budgetUsdMin.textContent = `$${Number(data.usd_per_minute).toFixed(3)}/min`;
       }
-      if (data.estimated_cost_usd !== undefined) {
-        budgetTotal.textContent = `$${parseFloat(data.estimated_cost_usd).toFixed(3)}`;
+
+      const totalVal = data.total_usd !== undefined ? data.total_usd : data.estimated_cost_usd;
+      if (totalVal !== undefined) {
+        budgetTotal.textContent = `$${parseFloat(totalVal).toFixed(4)}`;
       }
       return;
     }
+
     const matchTokens = data.match(/Total Tokens:\s*([0-9,]+)/i);
     if (matchTokens) budgetTokens.textContent = `${matchTokens[1]} tokens`;
 
     const matchImages = data.match(/Images Generated:\s*(\d+)/i);
     if (matchImages) budgetImages.textContent = `${matchImages[1]} calls`;
 
-    const matchVideos = data.match(/Videos Generated:\s*(\d+)/i);
-    if (matchVideos) budgetVeo.textContent = `${matchVideos[1]} clips`;
-
     const matchTotal = data.match(/(?:ESTIMATED TOTAL COST|Total Estimated Cost):\s*\$([0-9.]+)/i);
     if (matchTotal) {
-      budgetTotal.textContent = `$${parseFloat(matchTotal[1]).toFixed(3)}`;
+      budgetTotal.textContent = `$${parseFloat(matchTotal[1]).toFixed(4)}`;
     }
   }
 
@@ -888,15 +1459,16 @@
     partMastersGrid.innerHTML = '<div class="empty-notice" style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No Part masters assembled yet.</div>';
     subscenesGrid.innerHTML = '<div class="empty-notice" style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No working scenes rendered yet.</div>';
     gridsPanelsGrid.innerHTML = '<div class="empty-notice" style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No 3x2 comic grids or panel slices generated yet.</div>';
-    referencesGrid.innerHTML = '<div class="empty-notice" style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No historical portrait references acquired yet.</div>';
+    referencesGrid.innerHTML = '<div class="empty-notice" style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No portrait references acquired yet.</div>';
     folderDumpList.innerHTML = '<div class="empty-notice" style="color: var(--text-dim); padding: 1rem;">No files in output directory yet.</div>';
 
     partsCardsContainer.innerHTML = '';
     partsSection.style.display = 'none';
-
     masterShowcase.style.display = 'none';
     masterEmpty.style.display = 'block';
     hitlPanel.style.display = 'none';
+    clarifyingSection.style.display = 'none';
+    assetPlanSection.style.display = 'none';
 
     liveImagePlayer.style.display = 'none';
     liveVideoPlayer.style.display = 'block';
@@ -913,6 +1485,5 @@
       .replace(/'/g, '&#039;');
   }
 
-  // Run on load
   document.addEventListener('DOMContentLoaded', init);
 })();

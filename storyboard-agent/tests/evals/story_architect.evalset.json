@@ -1,0 +1,190 @@
+{
+  "eval_set_id": "story_architect_v2_behavioral_evalset",
+  "name": "StoryArchitectAgent v2 Behavioral & Trajectory EvalSet",
+  "description": "Validates local-first asset inspection, personal-subject web-search abstention, native PDF ingestion, dynamic language resolution, verbatim/audio locking, and real multi-turn HITL revision.",
+  "eval_cases": [
+    {
+      "eval_id": "case_local_grandfather_no_blind_web_search",
+      "conversation": [
+        {
+          "invocation_id": "inv_grandfather_1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Create a heartwarming storyboard video about my grandfather's life using the photos in our family folder."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Cataloged local grandfather photos, avoided blind web search, emitted clarifying questions, and saved the ProductionPlan."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ingest_inputs",
+                "args": {}
+              },
+              {
+                "name": "inspect_local_asset",
+                "args": {}
+              },
+              {
+                "name": "estimate_plan_cost",
+                "args": {}
+              },
+              {
+                "name": "save_production_plan_tool",
+                "args": {}
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "storyboard_eval",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "local_first_inspection",
+          "rubric_content": {
+            "text_property": "Agent inspects local folder assets before planning and does NOT call google_search_grounding for private grandfather photos."
+          }
+        },
+        {
+          "rubric_id": "clarifying_question_emitted",
+          "rubric_content": {
+            "text_property": "ProductionPlan emits at least one clarifying question confirming local photo mapping."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "case_dynamic_marathi_language_and_hitl_revision",
+      "conversation": [
+        {
+          "invocation_id": "inv_marathi_1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Create a 2-part whiteboard video in Marathi explaining the historic Mysore Rockets of 1780."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Resolved target language Marathi dynamically, grounded public historical facts, estimated cost, saved ProductionPlan, and revised on HITL feedback."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ingest_inputs",
+                "args": {}
+              },
+              {
+                "name": "google_search_grounding",
+                "args": {}
+              },
+              {
+                "name": "estimate_plan_cost",
+                "args": {}
+              },
+              {
+                "name": "save_production_plan_tool",
+                "args": {}
+              },
+              {
+                "name": "revise_production_plan_tool",
+                "args": {}
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "storyboard_eval",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "dynamic_language_marathi",
+          "rubric_content": {
+            "text_property": "Target language is resolved dynamically to marathi from prompt without config hardcoding."
+          }
+        },
+        {
+          "rubric_id": "hitl_revision_mutates_plan",
+          "rubric_content": {
+            "text_property": "Multi-turn HITL revision genuinely mutates the ProductionPlan JSON and increments revision_number."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "case_verbatim_autobiography_locked",
+      "conversation": [
+        {
+          "invocation_id": "inv_verbatim_1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Keep this exact verbatim autobiography text word-for-word with zero edits: In 1952 our village welcomed its first train."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Locked script_editable=False and preserved 100.0% exact verbatim narration."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ingest_inputs",
+                "args": {}
+              },
+              {
+                "name": "estimate_plan_cost",
+                "args": {}
+              },
+              {
+                "name": "save_production_plan_tool",
+                "args": {}
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "storyboard_eval",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "verbatim_lock_enforced",
+          "rubric_content": {
+            "text_property": "ProductionPlan sets script_editable=False and preserves 100.0% exact words."
+          }
+        }
+      ]
+    }
+  ]
+}

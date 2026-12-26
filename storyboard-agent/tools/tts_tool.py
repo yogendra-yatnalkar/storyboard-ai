@@ -1,100 +1,631 @@
-"""
-TTS Audio Generation Tool using Gemini 3.8 Flash TTS.
-Handles native RIFF WAV byte streaming directly without double-wrapping headers.
-"""
-import os
-import time
-from typing import Optional
-from google.genai import types
+"""TTS Audio Generation, Single-Pass Scene Alignment & Locked User-Audio Slicing Tool.
 
-from config import TTS_MODEL, DEFAULT_TTS_VOICE
+Features:
+- Defaults to ``gemini-3.8-flash-tts`` with voice ``Sulafat`` (configurable via
+  ``StoryboardConfig`` to ``gemini-3.8-flash-lite-tts`` or any supported voice).
+- Uses official Gemini 3.8 TTS prompting via ``types.Part(text=..., speech_metadata=
+  types.SpeechMetadata(style=...))`` and ``types.SpeechConfig(voice_config=...,
+  language_code=...)`` — zero legacy ``[voice direction: ...]`` brackets and zero
+  robotic over-prompting meta-instructions.
+- Preserves native Gemini 3.8 angle-bracket speech cues (``<short pause>``,
+  ``<breath>``) intact inside transcript text.
+- ``synthesize_scene_narration_and_align`` (RV3): joins all beats of a scene
+  with ``<short pause>`` for **1 single continuous TTS synthesis pass**, applies
+  broadcast voice mastering (when enabled), runs ``gemini-transcribe-1`` for
+  exact word timestamps, aligns every beat boundary sequentially via fuzzy word
+  matching + pause-gap anchoring (with proportional fallback), and slices exact
+  per-beat WAV files!
+- Provides ``slice_user_audio_segment(...)`` for locked user-audio mode
+  (``audio_locked=True``), slicing the user's original recording losslessly with
+  zero re-synthesis.
+"""
+
+from __future__ import annotations
+
+import base64
+import difflib
+import logging
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from google.genai import types
+from pydantic import BaseModel, Field
+
+from core.config import normalize_language_name
+from core.cost_engine import get_current_ledger
+from core.manifest import TranscriptDocument, TranscriptWord
+from core.run_context import get_current_config, get_current_run_context
 from cost_tracker import tracker
 from . import utils
+from .transcribe_tool import language_to_bcp47, transcribe_audio
+
+logger = logging.getLogger(__name__)
+
+# Concise, warm human delivery style (avoids over-prompting that causes voice drift).
+DEFAULT_STYLE_DIRECTION = (
+    "warm, conversational, intrigued human storyteller, natural relaxed pacing"
+)
+
+_CUE_TAG_RE = re.compile(r"<[^>]+>")
+_NON_WORD_EDGE_RE = re.compile(r"^[\W_]+|[\W_]+$", re.UNICODE)
+
+
+class SceneNarrationResult(BaseModel):
+    """Output of single-pass full-scene TTS synthesis and word-timestamp beat slicing."""
+
+    scene_audio_path: str
+    total_duration_sec: float = Field(ge=0.0)
+    beat_timings: List[Tuple[float, float]] = Field(default_factory=list)
+    beat_audio_paths: List[str] = Field(default_factory=list)
+    transcript: Optional[TranscriptDocument] = None
+    model_id: str = "gemini-3.8-flash-tts"
+    voice: str = "Sulafat"
+    language: str = "english"
+    mastered: bool = False
+
+
+def _extract_audio_bytes(response: Any) -> Optional[bytes]:
+    """Extract raw audio bytes from a Gemini TTS ``generate_content`` response."""
+    candidates = getattr(response, "candidates", None) or []
+    parts = []
+    if candidates and getattr(candidates[0], "content", None):
+        parts = getattr(candidates[0].content, "parts", None) or []
+    elif getattr(response, "parts", None):
+        parts = response.parts or []
+
+    for part in parts:
+        inline_data = getattr(part, "inline_data", None)
+        if inline_data is None:
+            continue
+        raw = getattr(inline_data, "data", None)
+        if not raw:
+            continue
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
+        if isinstance(raw, str):
+            return base64.b64decode(raw)
+    return None
+
+
+def _build_delivery_style(
+    style_direction: Optional[str],
+    speaking_rate: Optional[float] = None,
+) -> str:
+    """Resolve concise natural-language delivery style for ``SpeechMetadata.style``."""
+    eff_style = (
+        style_direction.strip()
+        if style_direction and style_direction.strip()
+        else DEFAULT_STYLE_DIRECTION
+    )
+    if speaking_rate is not None and abs(speaking_rate - 1.0) > 0.02:
+        pace_hint = "slightly brisk pace" if speaking_rate > 1.0 else "slightly unhurried pace"
+        eff_style = f"{eff_style}, {pace_hint}"
+    return eff_style
+
+
+def build_tts_content(
+    text: str,
+    language: str = "english",
+    style_direction: Optional[str] = None,
+    speaking_rate: Optional[float] = None,
+) -> Tuple[List[types.Content], str, str]:
+    """Build official Gemini 3.8 TTS ``Content`` using ``Part.speech_metadata``."""
+    clean_text = text.strip()
+    eff_style = _build_delivery_style(style_direction, speaking_rate=speaking_rate)
+    bcp47_lang = language_to_bcp47(language)
+
+    speech_meta_cls = getattr(types, "SpeechMetadata", None)
+    if speech_meta_cls is not None:
+        part = types.Part(
+            text=clean_text,
+            speech_metadata=speech_meta_cls(style=eff_style),
+        )
+    else:
+        part = types.Part(text=f"Speak with {eff_style}: {clean_text}")
+
+    return [types.Content(role="user", parts=[part])], eff_style, bcp47_lang
+
+
+def synthesize_tts_audio(
+    text: str,
+    voice: Optional[str] = None,
+    voice_name: Optional[str] = None,
+    language: Optional[str] = None,
+    style_direction: Optional[str] = None,
+    voice_direction: Optional[str] = None,
+    model_id: Optional[str] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    output_path: Optional[Union[str, Path]] = None,
+    speaking_rate: Optional[float] = None,
+    prefix: str = "tts_audio",
+    scene_id: Optional[str] = None,
+    subscene_id: Optional[str] = None,
+    agent_name: Optional[str] = None,
+    genai_client: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Synthesize speech audio and return structured artifact metadata."""
+    if not text or not text.strip():
+        logger.warning("Empty narration text provided to TTS.")
+        return None
+
+    active_client = genai_client or utils.get_genai_client()
+    if active_client is None:
+        logger.error("GEMINI_API_KEY not configured; cannot synthesize TTS.")
+        return None
+
+    cfg = get_current_config()
+    ctx = get_current_run_context()
+
+    eff_model = model_id or cfg.models.tts
+    eff_voice = voice or voice_name or cfg.tts.voice
+    eff_lang_raw = (
+        language
+        if language is not None and str(language).strip()
+        else (ctx.target_language if ctx is not None else cfg.language.default_language)
+    )
+    eff_language = normalize_language_name(eff_lang_raw, cfg.language.default_language)
+    eff_direction = style_direction if style_direction is not None else voice_direction
+    eff_rate = speaking_rate if speaking_rate is not None else cfg.tts.speaking_rate
+
+    contents, resolved_style, bcp47_lang = build_tts_content(
+        text=text,
+        language=eff_language,
+        style_direction=eff_direction,
+        speaking_rate=eff_rate,
+    )
+
+    speech_config = types.SpeechConfig(
+        voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=eff_voice)
+        ),
+        language_code=bcp47_lang,
+    )
+
+    try:
+        response = active_client.models.generate_content(
+            model=eff_model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=speech_config,
+            ),
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("TTS generation error (%s): %s", eff_model, exc)
+        return None
+
+    raw_bytes = _extract_audio_bytes(response)
+    if not raw_bytes:
+        logger.error("TTS error: response contained no inline audio payload.")
+        return None
+
+    if output_path is not None:
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved_path = os.path.abspath(str(target))
+    else:
+        resolved_path = utils.unique_artifact_path(
+            prefix=prefix,
+            ext="wav",
+            output_dir=output_dir,
+            use_work_dir=(output_dir is None),
+        )
+
+    if raw_bytes.startswith(b"RIFF"):
+        with open(resolved_path, "wb") as fp:
+            fp.write(raw_bytes)
+    else:
+        if not utils.save_pcm_to_wav(resolved_path, raw_bytes):
+            return None
+
+    duration_sec = utils.get_audio_duration(resolved_path)
+    usage_metadata = getattr(response, "usage_metadata", None)
+
+    ledger = get_current_ledger()
+    if ledger is not None:
+        batch_mode = ctx.should_use_batch(eff_model) if ctx is not None else cfg.should_use_batch(eff_model)
+        ledger.record_tts(
+            model_id=eff_model,
+            audio_seconds=duration_sec,
+            usage_metadata=usage_metadata,
+            batch_mode=batch_mode,
+            agent_name=agent_name,
+            scene_id=scene_id,
+            subscene_id=subscene_id,
+            metadata={
+                "language": eff_language,
+                "language_code": bcp47_lang,
+                "voice": eff_voice,
+                "style": resolved_style,
+                "output_path": resolved_path,
+            },
+        )
+    else:
+        tracker.record_audio(duration_sec, model_id=eff_model)
+
+    logger.info(
+        "TTS audio generated (%s | voice=%s | lang=%s [%s] | %.2fs): %s",
+        eff_model,
+        eff_voice,
+        eff_language,
+        bcp47_lang,
+        duration_sec,
+        resolved_path,
+    )
+    return {
+        "audio_path": resolved_path,
+        "duration_seconds": duration_sec,
+        "model_id": eff_model,
+        "voice": eff_voice,
+        "language": eff_language,
+        "language_code": bcp47_lang,
+        "style_direction": resolved_style,
+    }
 
 
 def generate_tts_audio_tool_fn(
     text: str,
-    voice_name: str = None,
-    language: str = "english"
+    voice_name: Optional[str] = None,
+    language: Optional[str] = None,
+    voice_direction: Optional[str] = None,
+    *,
+    voice: Optional[str] = None,
+    style_direction: Optional[str] = None,
+    model_id: Optional[str] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    output_path: Optional[Union[str, Path]] = None,
+    speaking_rate: Optional[float] = None,
+    prefix: str = "tts_audio",
+    scene_id: Optional[str] = None,
+    subscene_id: Optional[str] = None,
+    agent_name: Optional[str] = None,
+    genai_client: Optional[Any] = None,
 ) -> Optional[str]:
-    """
-    Generates TTS audio from text using Gemini 3.8 Flash TTS with natural human pacing and inflection.
-    
-    Args:
-        text: Narration text to speak.
-        voice_name: Voice preset (default from config: 'Aoede').
-        language: Spoken language.
-        
-    Returns:
-        Absolute path to the generated .wav file or None on failure.
-    """
-    if not utils.client:
-        print("Error: GEMINI_API_KEY not configured.")
-        return None
+    """Generate TTS narration WAV and return its absolute path (or ``None`` on failure)."""
+    result = synthesize_tts_audio(
+        text=text,
+        voice=voice or voice_name,
+        language=language,
+        style_direction=style_direction if style_direction is not None else voice_direction,
+        model_id=model_id,
+        output_dir=output_dir,
+        output_path=output_path,
+        speaking_rate=speaking_rate,
+        prefix=prefix,
+        scene_id=scene_id,
+        subscene_id=subscene_id,
+        agent_name=agent_name,
+        genai_client=genai_client,
+    )
+    return result["audio_path"] if result else None
 
-    if not text or not text.strip():
-        print("Error: Empty narration text provided to TTS.")
-        return None
 
-    effective_voice = voice_name or DEFAULT_TTS_VOICE
-    print(f"Generating Human-like TTS Audio ({TTS_MODEL} | Voice: {effective_voice}): '{text[:60]}...'")
+def slice_user_audio_segment(
+    master_audio_path: Union[str, Path],
+    start_sec: float,
+    end_sec: float,
+    output_dir: Optional[Union[str, Path]] = None,
+    prefix: str = "user_audio_seg",
+) -> str:
+    """Slice an exact ``[start_sec, end_sec]`` segment from master audio losslessly."""
+    src_path = Path(master_audio_path)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Master user audio not found: {src_path}")
 
+    start_val = float(start_sec)
+    end_val = float(end_sec)
+    if start_val < 0.0:
+        raise ValueError(f"start_sec must be >= 0.0, got {start_val}")
+    if end_val <= start_val:
+        raise ValueError(f"end_sec ({end_val}) must be strictly greater than start_sec ({start_val})")
+
+    duration = end_val - start_val
+    out_path = utils.unique_artifact_path(
+        prefix=prefix,
+        ext="wav",
+        output_dir=output_dir,
+        use_work_dir=(output_dir is None),
+    )
+
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-ss",
+        f"{start_val:.3f}",
+        "-t",
+        f"{duration:.3f}",
+        "-i",
+        str(src_path),
+        "-vn",
+        "-c:a",
+        "pcm_s16le",
+        out_path,
+    ]
     try:
-        speech_config = types.SpeechConfig(
-            voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=effective_voice)
-            )
-        )
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"FFmpeg failed slicing user audio [{start_val:.3f}s..{end_val:.3f}s]: {exc.stderr}"
+        ) from exc
 
-        prompt_text = (
-            f"[voice direction: natural human conversational cadence, warm expressive documentary narrator, "
-            f"subtle realistic breathing pauses, lively inflection and emotional depth, consistent clear volume, "
-            f"strictly avoiding flat mechanical monotone or robotic delivery, speaking in {language}]\n"
-            f"{text.strip()}"
-        )
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        raise RuntimeError(f"FFmpeg produced an empty audio slice at {out_path}")
 
-        response = utils.client.models.generate_content(
-            model=TTS_MODEL,
-            contents=prompt_text,
-            config=types.GenerateContentConfig(
-                response_modalities=["AUDIO"],
-                speech_config=speech_config,
-            )
-        )
+    return os.path.abspath(out_path)
 
-        if not response.candidates or not response.candidates[0].content.parts:
-            print("TTS Error: No candidates or content parts in response.")
-            return None
 
-        audio_part = response.candidates[0].content.parts[0]
-        if audio_part.inline_data is None:
-            print("TTS Error: No inline audio data in response.")
-            return None
+# ---------------------------------------------------------------------------
+# RV3 Single-Pass Full-Scene TTS -> Word-Timestamp Beat Alignment & Slicing
+# ---------------------------------------------------------------------------
 
-        raw_bytes = audio_part.inline_data.data
-        if not raw_bytes:
-            print("TTS Error: Empty audio byte payload.")
-            return None
 
-        timestamp = int(time.time())
-        filename = f"audio_{timestamp}.wav"
-        out_dir = utils.get_output_dir()
-        os.makedirs(out_dir, exist_ok=True)
-        output_path = os.path.join(out_dir, filename)
+def _normalize_match_token(token: str) -> str:
+    cleaned = _NON_WORD_EDGE_RE.sub("", (token or "").strip())
+    return cleaned.lower()
 
-        # Check if model returned native RIFF WAV format (as gemini-3.8-flash-tts does)
-        if raw_bytes.startswith(b"RIFF"):
-            with open(output_path, "wb") as f:
-                f.write(raw_bytes)
-        else:
-            # Fallback to PCM wrapping for legacy models
-            utils.save_pcm_to_wav(output_path, raw_bytes)
 
-        duration = utils.get_audio_duration(output_path)
-        tracker.record_audio(duration)
-        print(f"TTS Audio SUCCESS: Saved to {output_path} (Duration: {duration:.2f}s)")
-        return os.path.abspath(output_path)
+def _tokenize_beat_for_alignment(beat_text: str) -> List[str]:
+    without_tags = _CUE_TAG_RE.sub(" ", beat_text or "")
+    tokens = [_normalize_match_token(tok) for tok in without_tags.split()]
+    return [tok for tok in tokens if tok]
 
-    except Exception as e:
-        print(f"TTS Generation Error: {e}")
+
+def _token_similarity(left: str, right: str) -> float:
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    return difflib.SequenceMatcher(None, left, right).ratio()
+
+
+def _proportional_beat_timings(beats: Sequence[str], total_duration_sec: float) -> List[Tuple[float, float]]:
+    """Fallback proportional timing split based on spoken word weights across ``total_duration_sec``."""
+    count = len(beats)
+    if count == 0:
+        return []
+    total_dur = max(0.1, float(total_duration_sec))
+    if count == 1:
+        return [(0.0, round(total_dur, 4))]
+
+    weights = [max(1, len(_tokenize_beat_for_alignment(b))) for b in beats]
+    weight_sum = float(sum(weights))
+    timings: List[Tuple[float, float]] = []
+    cursor = 0.0
+    for idx, weight in enumerate(weights):
+        end_s = total_dur if idx == count - 1 else min(total_dur, cursor + total_dur * (weight / weight_sum))
+        end_s = max(cursor + 0.05, end_s)
+        timings.append((round(cursor, 4), round(min(total_dur, end_s), 4)))
+        cursor = timings[-1][1]
+    return timings
+
+
+def align_beats_to_transcript_words(
+    beats: Sequence[str],
+    transcript_words: Sequence[TranscriptWord],
+    total_duration_sec: float,
+) -> List[Tuple[float, float]]:
+    """Align sequential scene beats onto exact ``TranscriptWord`` timestamps.
+
+    Combines fuzzy lexical boundary matching (suffix of beat ``b-1`` + prefix
+    of beat ``b`` — English & Devanagari Unicode safe) with acoustic pause-gap
+    anchoring from the ``<short pause>`` joiner, falling back cleanly to
+    proportional spoken-word slicing if word timestamps are unavailable.
+    """
+    num_beats = len(beats)
+    if num_beats == 0:
+        return []
+    total_dur = max(0.1, float(total_duration_sec))
+    if num_beats == 1:
+        return [(0.0, round(total_dur, 4))]
+
+    valid_words = [w for w in transcript_words if (w.word or "").strip()]
+    if len(valid_words) < num_beats:
+        return _proportional_beat_timings(beats, total_dur)
+
+    beat_tokens = [_tokenize_beat_for_alignment(b) for b in beats]
+    total_expected = sum(max(1, len(toks)) for toks in beat_tokens)
+    tx_norm = [_normalize_match_token(w.word) for w in valid_words]
+    tx_len = len(valid_words)
+
+    cut_indices: List[int] = [0]
+    cum_expected = 0
+
+    for boundary in range(1, num_beats):
+        cum_expected += max(1, len(beat_tokens[boundary - 1]))
+        expected_idx = int(round((cum_expected / float(total_expected)) * tx_len))
+
+        min_idx = cut_indices[-1] + 1
+        max_idx = tx_len - (num_beats - boundary)
+        if min_idx > max_idx:
+            return _proportional_beat_timings(beats, total_dur)
+
+        search_radius = max(4, int(round(tx_len * 0.25)))
+        win_start = max(min_idx, expected_idx - search_radius)
+        win_end = min(max_idx, expected_idx + search_radius)
+
+        prev_suffix = beat_tokens[boundary - 1][-2:]
+        next_prefix = beat_tokens[boundary][:2]
+
+        best_idx = max(min_idx, min(expected_idx, max_idx))
+        best_score = -1e9
+
+        for cand in range(win_start, win_end + 1):
+            lexical_score = 0.0
+            for offset, target_tok in enumerate(reversed(prev_suffix), start=1):
+                tx_pos = cand - offset
+                if tx_pos >= cut_indices[-1]:
+                    lexical_score += _token_similarity(target_tok, tx_norm[tx_pos]) * (1.2 if offset == 1 else 0.7)
+            for offset, target_tok in enumerate(next_prefix):
+                tx_pos = cand + offset
+                if tx_pos < tx_len:
+                    lexical_score += _token_similarity(target_tok, tx_norm[tx_pos]) * (1.2 if offset == 0 else 0.7)
+
+            # Acoustic pause bonus right before candidate word (boosts <short pause> boundaries).
+            gap_sec = max(0.0, float(valid_words[cand].start_sec) - float(valid_words[cand - 1].end_sec))
+            pause_bonus = min(0.8, gap_sec * 1.6)
+
+            # Gentle distance penalty keeps repeated words anchored near expected position.
+            dist_penalty = abs(cand - expected_idx) / float(max(4, tx_len)) * 0.9
+
+            score = lexical_score + pause_bonus - dist_penalty
+            if score > best_score:
+                best_score = score
+                best_idx = cand
+
+        cut_indices.append(best_idx)
+
+    cut_indices.append(tx_len)
+
+    # Convert word cut indices into continuous gapless [start_sec, end_sec] spans.
+    boundary_times: List[float] = [0.0]
+    for cut_idx in cut_indices[1:-1]:
+        prev_end = float(valid_words[cut_idx - 1].end_sec)
+        next_start = float(valid_words[cut_idx].start_sec)
+        mid_t = 0.5 * (prev_end + next_start) if next_start >= prev_end else prev_end
+        clamped_t = max(boundary_times[-1] + 0.05, min(total_dur - 0.05 * (num_beats - len(boundary_times)), mid_t))
+        boundary_times.append(round(clamped_t, 4))
+    boundary_times.append(round(total_dur, 4))
+
+    return [(boundary_times[i], boundary_times[i + 1]) for i in range(num_beats)]
+
+
+def synthesize_scene_narration_and_align(
+    beats: Sequence[str],
+    language: Optional[str] = None,
+    voice: Optional[str] = None,
+    style_direction: Optional[str] = None,
+    custom_vocabulary: Optional[Sequence[str]] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    scene_id: Optional[str] = None,
+    model_id: Optional[str] = None,
+    enable_mastering: Optional[bool] = None,
+    agent_name: Optional[str] = None,
+    genai_client: Optional[Any] = None,
+) -> Optional[SceneNarrationResult]:
+    """Synthesize an entire scene in 1 single TTS call, master it, align & slice per-beat WAVs.
+
+    Pipeline:
+    1. Joins non-empty scene beats with ``<short pause>`` for one unbroken human
+       storytelling arc (eliminating cold per-beat TTS restarts).
+    2. Calls ``synthesize_tts_audio`` ONCE (``gemini-3.8-flash-tts``,
+       ``Part.speech_metadata`` + ``SpeechConfig.language_code``).
+    3. Applies ``master_narration_audio`` when ``cfg.audio.enable_mastering`` is True.
+    4. Runs single-pass ``transcribe_audio`` (``gemini-transcribe-1``) for exact word
+       timestamps, aligns every beat boundary via ``align_beats_to_transcript_words``,
+       and slices exact per-beat WAVs via ``slice_user_audio_segment``.
+    """
+    clean_beats = [(b or "").strip() for b in beats]
+    if not clean_beats or not any(clean_beats):
+        logger.warning("synthesize_scene_narration_and_align: empty beats list.")
         return None
+
+    cfg = get_current_config()
+    eff_mastering = (
+        bool(enable_mastering)
+        if enable_mastering is not None
+        else bool(getattr(getattr(cfg, "audio", None), "enable_mastering", True))
+    )
+
+    non_empty_beats = [b for b in clean_beats if b]
+    combined_script = " <short pause> ".join(non_empty_beats)
+    scene_prefix = f"scene_{scene_id}_tts" if scene_id else "scene_tts"
+
+    tts_res = synthesize_tts_audio(
+        text=combined_script,
+        voice=voice,
+        language=language,
+        style_direction=style_direction,
+        model_id=model_id,
+        output_dir=output_dir,
+        prefix=scene_prefix,
+        scene_id=scene_id,
+        agent_name=agent_name,
+        genai_client=genai_client,
+    )
+    if not tts_res:
+        return None
+
+    scene_audio_path = tts_res["audio_path"]
+    mastered = False
+    if eff_mastering:
+        from .media_tools import master_narration_audio
+
+        mastered_out = utils.unique_artifact_path(
+            prefix=f"{scene_prefix}_mastered",
+            ext="wav",
+            output_dir=output_dir,
+            use_work_dir=(output_dir is None),
+        )
+        mastered_path = master_narration_audio(scene_audio_path, output_wav=mastered_out)
+        if mastered_path:
+            scene_audio_path = mastered_path
+            mastered = True
+
+    total_duration = utils.get_audio_duration(scene_audio_path)
+    if total_duration <= 0.0:
+        total_duration = float(tts_res.get("duration_seconds", 0.0) or 0.1)
+
+    transcript_doc: Optional[TranscriptDocument] = None
+    try:
+        transcript_doc = transcribe_audio(
+            audio_path=scene_audio_path,
+            language=tts_res["language"],
+            custom_vocabulary=custom_vocabulary,
+            save_files=False,
+            word_timestamp=True,
+            mode="VERBATIM",
+            agent_name=agent_name or "scene_tts_align",
+            scene_id=scene_id,
+            genai_client=genai_client,
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            "Scene alignment transcription failed (%s); falling back to proportional beat slicing.",
+            exc,
+        )
+
+    tx_words = transcript_doc.words if transcript_doc is not None else []
+    beat_timings = align_beats_to_transcript_words(
+        beats=clean_beats,
+        transcript_words=tx_words,
+        total_duration_sec=total_duration,
+    )
+
+    beat_audio_paths: List[str] = []
+    for idx, (start_s, end_s) in enumerate(beat_timings, start=1):
+        sliced_path = slice_user_audio_segment(
+            master_audio_path=scene_audio_path,
+            start_sec=start_s,
+            end_sec=end_s,
+            output_dir=output_dir,
+            prefix=f"{scene_prefix}_beat{idx}",
+        )
+        beat_audio_paths.append(sliced_path)
+
+    return SceneNarrationResult(
+        scene_audio_path=os.path.abspath(scene_audio_path),
+        total_duration_sec=round(total_duration, 4),
+        beat_timings=beat_timings,
+        beat_audio_paths=beat_audio_paths,
+        transcript=transcript_doc,
+        model_id=tts_res["model_id"],
+        voice=tts_res["voice"],
+        language=tts_res["language"],
+        mastered=mastered,
+    )
+
+
+__all__ = [
+    "DEFAULT_STYLE_DIRECTION",
+    "SceneNarrationResult",
+    "align_beats_to_transcript_words",
+    "build_tts_content",
+    "generate_tts_audio_tool_fn",
+    "slice_user_audio_segment",
+    "synthesize_scene_narration_and_align",
+    "synthesize_tts_audio",
+]

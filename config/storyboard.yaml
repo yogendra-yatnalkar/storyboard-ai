@@ -1,0 +1,139 @@
+# Storyboard AI v2 — Central Configuration
+# Precedence: Pydantic defaults -> config/storyboard.yaml -> .env / env vars -> runtime overrides.
+#
+# Language Policy:
+# - Default language is ALWAYS English.
+# - Target language is NEVER hardcoded in this file; it is resolved dynamically
+#   from user instructions or explicit CLI/UI parameters at runtime.
+
+language:
+  default_language: english
+
+models:
+  director: gemini-4-neon
+  director_thinking_level: xhigh
+  director_revision_thinking_level: high
+  subagent: gemini-4-helium
+  subagent_thinking_level: medium
+  vision_qa: gemini-4-helium
+  vision_qa_thinking_level: medium
+  reference_selector: gemini-4-helium
+  reference_selector_thinking_level: medium
+  translator: gemini-4-helium
+  translator_thinking_level: medium
+  deep_research: deep-research-preview-04-2026
+  image_gen: gemini-nano-banana-3
+  tts: gemini-3.8-flash-tts
+  transcribe: gemini-transcribe-1
+  video_gen: gemini-omni-1.2-flash
+  bgm: lyria-3.5
+
+image_gen:
+  resolution: 2K
+  thinking_level: minimal   # Phase-0 empirical finding: minimal thinking halves 2K grid cost (~$0.052)
+  aspect_ratio: "16:9"
+  grid_layout: 2x2          # Supported: "2x2" (4 full-bleed 16:9), "3x2" (6), "3x3" (9 full-bleed 16:9)
+  grid_rows: 2
+  grid_cols: 2
+  panels_per_scene: 4
+  proactive_svg_callouts: true
+  style_preset: whiteboard_selective_color
+  whiteboard_outline_style: >-
+    Clean minimalist whiteboard marker drawing on pure white background,
+    bold crisp black ink contours with tasteful selective color accents,
+    zero muddy shading, zero cross-hatching, publication-grade storyboard art.
+
+video_gen:
+  enabled: true
+  provider: gemini_omni     # Supported: "gemini_omni", "veo"
+  resolution: 360p          # Supported: "360p" or "720p"
+  upscale_to_720p: true     # Local FFmpeg 720p whiteboard upsampling when resolution == "360p"
+  max_calls_per_subscene: 1 # Hard ceiling enforced in config & runtime (<= 1)
+  scope: all_panels         # "all_panels" (default: every sub-scene <=1 call), "climax", "last_panel", "random_50", "none"
+  mode: after_drawing       # "after_drawing", "video_only", "drawing_only"
+  duration_seconds: 5       # Configurable (e.g. 5 or 8); serialized as "5s"/"8s" for gemini-omni-1.2-flash
+  use_motion_first_frame_for_drawing: true  # Compute motion first, draw Frame #0 -> 0-seam handoff into motion
+
+liveliness:
+  enabled: true
+  model: gemini-4-neon
+  thinking_level: medium
+  backend: canvas_2d        # Supported: "canvas_2d" (Playwright HTML5 Canvas 2D), "python_layered"
+  max_static_hold_sec: 1.5  # Never freeze longer than 1.5s; animate remaining audio gap cleanly
+  fps: 24                   # Unified 24 fps pipeline across draw, motion, liveliness, and master
+  max_codegen_retries: 2
+  max_canvas_duration_sec: 12.0
+
+bgm:
+  enabled: true
+  duck_volume_db: -22.0
+
+tts:
+  voice: Sulafat
+  target_wpm: 115
+  speaking_rate: 1.0
+  single_pass_scene_narration: true
+
+audio:
+  enable_mastering: true
+  enable_marker_foley: true
+  marker_foley_volume_db: -24.0
+
+draw:
+  style: ink_stroke         # Supported: "ink_stroke" (continuous pen contours) or "tile_sweep"
+
+subtitles:
+  word_pop_enabled: true    # 3-5 whole-word ASS highlight chunks (HarfBuzz complex shaping safe)
+  words_per_chunk: 4
+
+reference_search:
+  max_references: 3         # Capped at 2-3 visual references per scene
+  allow_watermarked: true   # Watermarked stock photos are valid visual references for Nano Banana
+  contact_sheet_candidates: 8
+  engines:
+    - bing
+    - duckduckgo
+    - openverse
+    - og_image
+    - wikimedia
+
+sam:
+  enabled: true
+  api_url: https://sam3-app-1040077537378.us-east4.run.app/predict
+  min_groups: 3
+  max_groups: 5
+  upload_max_dim: 768
+  jpeg_quality: 85
+  token_cache_minutes: 45
+  max_workers: 3
+  timeout_seconds: 60
+
+execution:
+  batch_api_mode: false     # Strictly config-controlled & auto-gated by model_registry.supports_batch
+  parallel_batch_size: 2
+  max_parts: 3
+  output_width: 1280
+  output_height: 720
+  fps: 24
+  scene_transition: fadewhite   # Supported: "fadewhite" (default), "fade", "slideleft", "smoothleft", "none"
+  scene_transition_sec: 0.45
+  subscene_breath_sec: 0.35     # Calm non-overlapping pause between sub-scenes (zero audio overlap)
+  scene_breath_sec: 0.65        # Calm non-overlapping pause between major chapters
+  output_dir: output
+  cleanup_work_dir: true
+  static_hold_max_seconds: 5.0
+  research_mode: web_search # "none", "web_search", "url_grounding", "deep_research"
+
+budget:
+  warn_at_usd: 3.00         # Soft warning threshold (no artificial $1 hard stop in production)
+  max_run_usd: 8.00         # Optional upper guardrail; set enforce_hard_cap: true to hard-stop
+  enforce_hard_cap: false
+
+pricing:
+  online_url: https://ai.google.dev/gemini-api/docs/pricing
+  snapshot_path: config/pricing_snapshot.json
+  cache_path: .cache/pricing_live_cache.json
+  cache_ttl_hours: 24.0
+  auto_fetch_online: true
+  fetch_timeout_seconds: 10.0
+  include_grounding_free_tier_allowance: false

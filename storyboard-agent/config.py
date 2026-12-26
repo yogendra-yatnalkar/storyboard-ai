@@ -1,81 +1,198 @@
-import os
-from dotenv import load_dotenv
+"""Backward-compatible thin configuration shim over ``core.config`` & ``core.model_registry``.
+
+All new v2 modules should import directly from ``core.config`` and
+``core.model_registry``. Existing tools/agents importing legacy constants from
+``config`` continue to work seamlessly while inheriting v2 model defaults and
+capability-driven ``ThinkingConfig`` construction.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional
+
 from google.genai import types
 
-load_dotenv()
+from core.config import (
+    StoryboardConfig,
+    get_default_config,
+    load_config,
+    resolve_target_language,
+)
+from core.model_registry import default_model_registry, get_model_registry
+from core.run_context import get_current_config
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+logger = logging.getLogger(__name__)
 
-# Models
-MODEL_NAME = "gemini-3.8-flash"
-THINKING_LEVEL = "MEDIUM"
+storyboard_config: StoryboardConfig = get_default_config()
 
-# Deep Research Model
-DEEP_RESEARCH_MODEL = "deep-research-preview-04-2026"
+# Credentials
+GEMINI_API_KEY: Optional[str] = storyboard_config.gemini_api_key
 
-# Image Generation Model
-IMAGE_GEN_MODEL = "gemini-3.1-flash-image"
+# Models (v2 defaults driven by config/storyboard.yaml -> .env)
+DIRECTOR_MODEL: str = storyboard_config.models.director
+DIRECTOR_THINKING_LEVEL: str = storyboard_config.models.director_thinking_level
+DIRECTOR_REVISION_THINKING_LEVEL: str = storyboard_config.models.director_revision_thinking_level
+MODEL_NAME: str = storyboard_config.models.subagent
+THINKING_LEVEL: str = storyboard_config.models.subagent_thinking_level
+DEEP_RESEARCH_MODEL: str = storyboard_config.models.deep_research
+IMAGE_GEN_MODEL: str = storyboard_config.models.image_gen
+TTS_MODEL: str = storyboard_config.models.tts
+DEFAULT_TTS_VOICE: str = storyboard_config.tts.voice
+TRANSCRIBE_MODEL: str = storyboard_config.models.transcribe
+VIDEO_GEN_MODEL: str = storyboard_config.models.video_gen
+BGM_MODEL: str = storyboard_config.models.bgm
 
-# TTS Model
-TTS_MODEL = "gemini-3.8-flash-tts"
-DEFAULT_TTS_VOICE = "Aoede"
+# Legacy Video / Veo aliases
+VIDEO_PROVIDER: str = storyboard_config.video_gen.provider
+VEO_MODEL: str = storyboard_config.models.video_gen
+VEO_RESOLUTION: str = storyboard_config.video_gen.resolution
+ENABLE_VEO: bool = storyboard_config.video_gen.enabled
+DEFAULT_ENABLE_VEO: bool = ENABLE_VEO
+VEO_SCOPE: str = storyboard_config.video_gen.scope
+DEFAULT_VEO_SCOPE: str = VEO_SCOPE
+VEO_MODE: str = storyboard_config.video_gen.mode
+DEFAULT_VEO_MODE: str = VEO_MODE
+USE_MOTION_FIRST_FRAME_FOR_DRAWING: bool = storyboard_config.video_gen.use_motion_first_frame_for_drawing
 
-# Veo Video Generation Model
-VEO_MODEL = "veo-3.1-lite-generate-preview"
-VEO_RESOLUTION = "720p"
+# Liveliness Canvas 2D Animation Defaults
+ENABLE_LIVELINESS: bool = storyboard_config.liveliness.enabled
+LIVELINESS_MODEL: str = storyboard_config.liveliness.model
+LIVELINESS_THINKING_LEVEL: str = storyboard_config.liveliness.thinking_level
+LIVELINESS_BACKEND: str = storyboard_config.liveliness.backend
+LIVELINESS_MAX_STATIC_HOLD_SEC: float = storyboard_config.liveliness.max_static_hold_sec
+LIVELINESS_FPS: int = storyboard_config.liveliness.fps
 
-# SAM Segmentation Model URL
-SAM_API_URL = "https://sam3-app-1040077537378.us-east4.run.app/predict"
+# Grid & Presentation Style
+GRID_LAYOUT: str = storyboard_config.image_gen.grid_layout
+PANELS_PER_SCENE: int = storyboard_config.image_gen.panels_per_scene
+PROACTIVE_SVG_CALLOUTS: bool = storyboard_config.image_gen.proactive_svg_callouts
+
+# RV3 Audio, BGM, Draw, Subtitles & Transition Defaults
+ENABLE_BGM: bool = storyboard_config.bgm.enabled
+BGM_DUCK_VOLUME_DB: float = storyboard_config.bgm.duck_volume_db
+SINGLE_PASS_SCENE_NARRATION: bool = storyboard_config.tts.single_pass_scene_narration
+ENABLE_AUDIO_MASTERING: bool = storyboard_config.audio.enable_mastering
+ENABLE_MARKER_FOLEY: bool = storyboard_config.audio.enable_marker_foley
+MARKER_FOLEY_VOLUME_DB: float = storyboard_config.audio.marker_foley_volume_db
+DRAW_STYLE: str = storyboard_config.draw.style
+SCENE_TRANSITION: str = storyboard_config.execution.scene_transition
+SCENE_TRANSITION_SEC: float = storyboard_config.execution.scene_transition_sec
+SUBSCENE_BREATH_SEC: float = storyboard_config.execution.subscene_breath_sec
+SCENE_BREATH_SEC: float = storyboard_config.execution.scene_breath_sec
+WORD_POP_SUBTITLES: bool = storyboard_config.subtitles.word_pop_enabled
+SUBTITLES_WORDS_PER_CHUNK: int = storyboard_config.subtitles.words_per_chunk
+
+# SAM 3 Segmentation
+SAM_API_URL: str = storyboard_config.sam.api_url
+ENABLE_SAM: bool = storyboard_config.sam.enabled
+DEFAULT_ENABLE_SAM: bool = ENABLE_SAM
 
 # Drawing & Presentation Style
-WHITEBOARD_OUTLINE_STYLE = (
-    "Clean minimalist whiteboard marker drawing, bold crisp black contours, "
-    "pure white background, strictly zero cross-hatching, zero texture fills, "
-    "zero gray shading, pure coloring-book line art style."
-)
-# Video Dimensions: Unified Native 720p for Whiteboard & Veo Parity
-OUTPUT_WIDTH = 1280
-OUTPUT_HEIGHT = 720
-MAX_REFERENCES_PER_SCENE = 2
-
-# Master Feature Flags (Centralized Config-Driven)
-# If ENABLE_VEO is False, Veo is strictly forbidden system-wide across all agents.
-ENABLE_VEO = os.getenv("ENABLE_VEO", "True").lower() in ("true", "1", "yes")
-DEFAULT_ENABLE_VEO = ENABLE_VEO
-VEO_SCOPE = os.getenv("VEO_SCOPE", "random_50")  # Options: "none", "last_panel", "random_50", "all_panels"
-DEFAULT_VEO_SCOPE = VEO_SCOPE
-VEO_MODE = os.getenv("VEO_MODE", "after_drawing")    # Options: "after_drawing" (drawing + Veo), "veo_only"
-DEFAULT_VEO_MODE = VEO_MODE
-
-# SAM 3 Segmentation Master Flag
-ENABLE_SAM = os.getenv("ENABLE_SAM", "True").lower() in ("true", "1", "yes")
-DEFAULT_ENABLE_SAM = ENABLE_SAM
+WHITEBOARD_OUTLINE_STYLE: str = storyboard_config.image_gen.whiteboard_outline_style
+OUTPUT_WIDTH: int = storyboard_config.execution.output_width
+OUTPUT_HEIGHT: int = storyboard_config.execution.output_height
+MAX_REFERENCES_PER_SCENE: int = storyboard_config.reference_search.max_references
 
 # Pipeline & Concurrency Defaults
-DEFAULT_RESEARCH_MODE = "web_search"  # Options: "none", "web_search", "url_grounding", "deep_research"
-DEFAULT_VERBATIM_MODE = False
-DEFAULT_LANGUAGE = "english"
-PARALLEL_BATCH_SIZE = int(os.getenv("PARALLEL_BATCH_SIZE", "2"))
-MAX_PARTS = int(os.getenv("MAX_PARTS", "3"))
+DEFAULT_RESEARCH_MODE: str = storyboard_config.execution.research_mode
+DEFAULT_VERBATIM_MODE: bool = False
+DEFAULT_LANGUAGE: str = storyboard_config.language.default_language
+PARALLEL_BATCH_SIZE: int = storyboard_config.execution.parallel_batch_size
+MAX_PARTS: int = storyboard_config.execution.max_parts
 
 
-def get_generation_config(model: str = MODEL_NAME, thinking_level: str = None, **kwargs) -> types.GenerateContentConfig:
+def get_config() -> StoryboardConfig:
+    """Return active run's ``StoryboardConfig`` if in a run context, else default config."""
+    return get_current_config()
+
+
+def get_generation_config(
+    model: str = MODEL_NAME,
+    thinking_level: Optional[str] = None,
+    **kwargs: Any,
+) -> types.GenerateContentConfig:
+    """Build a capability-aware ``GenerateContentConfig`` via ``ModelCapabilityRegistry``.
+
+    Replaces the legacy substring check with explicit registry capabilities so
+    ``gemini-4-neon`` (``xhigh``) and ``gemini-4-helium`` (``medium``) build valid
+    ``ThinkingConfig`` instances while non-thinking models stay clean.
     """
-    Returns a GenerateContentConfig.
-    Thinking level is ONLY applied to models that support it (e.g. gemini-3.8-flash).
-    """
-    cfg_args = dict(kwargs)
-    
-    # Only apply thinking if model supports reasoning and thinking_level is specified or defaulted for MODEL_NAME
-    supports_thinking = ("flash" in model.lower() or "pro" in model.lower()) and ("image" not in model.lower()) and ("tts" not in model.lower())
-    
-    effective_thinking = thinking_level if thinking_level is not None else (THINKING_LEVEL if supports_thinking else None)
-    
-    if supports_thinking and effective_thinking:
-        cfg_args["thinking_config"] = types.ThinkingConfig(thinking_level=effective_thinking)
-
-    return types.GenerateContentConfig(**cfg_args)
+    return default_model_registry.build_generate_content_config(
+        model_id=model,
+        thinking_level=thinking_level,
+        **kwargs,
+    )
 
 
 if not GEMINI_API_KEY:
-    print("WARNING: GEMINI_API_KEY not found in environment variables.")
+    logger.debug("GEMINI_API_KEY not found in environment variables.")
+
+
+__all__ = [
+    "BGM_DUCK_VOLUME_DB",
+    "BGM_MODEL",
+    "DEEP_RESEARCH_MODEL",
+    "DEFAULT_ENABLE_SAM",
+    "DEFAULT_ENABLE_VEO",
+    "DEFAULT_LANGUAGE",
+    "DEFAULT_RESEARCH_MODE",
+    "DEFAULT_TTS_VOICE",
+    "DEFAULT_VERBATIM_MODE",
+    "DEFAULT_VEO_MODE",
+    "DEFAULT_VEO_SCOPE",
+    "DIRECTOR_MODEL",
+    "DIRECTOR_REVISION_THINKING_LEVEL",
+    "DIRECTOR_THINKING_LEVEL",
+    "DRAW_STYLE",
+    "ENABLE_AUDIO_MASTERING",
+    "ENABLE_BGM",
+    "ENABLE_LIVELINESS",
+    "ENABLE_MARKER_FOLEY",
+    "ENABLE_SAM",
+    "ENABLE_VEO",
+    "GEMINI_API_KEY",
+    "GRID_LAYOUT",
+    "IMAGE_GEN_MODEL",
+    "LIVELINESS_BACKEND",
+    "LIVELINESS_FPS",
+    "LIVELINESS_MAX_STATIC_HOLD_SEC",
+    "LIVELINESS_MODEL",
+    "LIVELINESS_THINKING_LEVEL",
+    "MARKER_FOLEY_VOLUME_DB",
+    "MAX_PARTS",
+    "MAX_REFERENCES_PER_SCENE",
+    "MODEL_NAME",
+    "OUTPUT_HEIGHT",
+    "OUTPUT_WIDTH",
+    "PANELS_PER_SCENE",
+    "PARALLEL_BATCH_SIZE",
+    "PROACTIVE_SVG_CALLOUTS",
+    "SAM_API_URL",
+    "SCENE_BREATH_SEC",
+    "SCENE_TRANSITION",
+    "SCENE_TRANSITION_SEC",
+    "SINGLE_PASS_SCENE_NARRATION",
+    "SUBSCENE_BREATH_SEC",
+    "SUBTITLES_WORDS_PER_CHUNK",
+    "THINKING_LEVEL",
+    "TRANSCRIBE_MODEL",
+    "TTS_MODEL",
+    "USE_MOTION_FIRST_FRAME_FOR_DRAWING",
+    "VEO_MODE",
+    "VEO_MODEL",
+    "VEO_RESOLUTION",
+    "VEO_SCOPE",
+    "VIDEO_GEN_MODEL",
+    "VIDEO_PROVIDER",
+    "WHITEBOARD_OUTLINE_STYLE",
+    "WORD_POP_SUBTITLES",
+    "StoryboardConfig",
+    "default_model_registry",
+    "get_config",
+    "get_generation_config",
+    "get_model_registry",
+    "load_config",
+    "resolve_target_language",
+    "storyboard_config",
+]

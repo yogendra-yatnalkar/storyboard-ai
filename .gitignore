@@ -148,4 +148,14 @@ old/
 .vscode/
 .agents/
 output/
+**/output/
 storyboard-agent/output/
+storyboard-agent/spikes/outputs/
+assets/bgm_library/*.mp3
+assets/bgm_library/*.wav
+**/*.mp3
+**/*.wav
+**/*.mp4
+**/*.db
+**/*.sqlite*
+.cache/

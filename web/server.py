@@ -1,16 +1,22 @@
 """
 Storyboard AI - FastAPI Web Server.
 Provides REST and SSE endpoints for the Storyboard Studio web interface,
-manages agent execution lifecycle, and streams video/image assets with HTTP 206 range support.
+manages multi-turn HITL planning/revision/production lifecycles, supports multi-file uploads
+and local folder ingestion, exposes read-only history & itemized cost reports with strict
+path-traversal validation, runs video translation flows, and streams media assets.
 """
 import asyncio
 import json
 import os
+import re
 import sys
-from typing import Optional
-from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
+import uuid
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,14 +32,22 @@ if AGENT_ROOT not in sys.path:
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-import config
-from web.runner_service import service, StoryboardRun
+# pylint: disable=wrong-import-position
+from web.runner_service import (
+    ALLOWED_UPLOAD_EXTENSIONS,
+    PathTraversalError,
+    VALID_GRID_LAYOUTS,
+    classify_upload_modality,
+    resolve_safe_input_folder,
+    service,
+)
+# pylint: enable=wrong-import-position
 
 # Create FastAPI app
 app = FastAPI(
     title="Storyboard AI - Studio",
     description="Interactive Multi-Agent Storyboard Production Studio powered by Google ADK & Gemini",
-    version="2.0.0"
+    version="2.0.0",
 )
 
 # Enable CORS for flexible local or Cloud Run origins
@@ -50,16 +64,90 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
 
 
+# ---------------------------------------------------------------------------
 # Request & Response Models
+# ---------------------------------------------------------------------------
+
+class ConfigOverrides(BaseModel):
+    grid_layout: Optional[str] = Field(
+        None,
+        description="Storyboard grid layout: '2x2' (Full-Bleed 16:9), '3x2', or '3x3'",
+    )
+    enable_video_gen: Optional[bool] = Field(
+        None,
+        description="Enable post-drawing AI video motion (ON by default)",
+    )
+    video_resolution: Optional[str] = Field(None, description="Video motion resolution: '360p' or '720p'")
+    enable_liveliness: Optional[bool] = Field(
+        None,
+        description="Enable Neon HTML5 Canvas 2D LivelinessAgent (ON by default)",
+    )
+    batch_api_mode: Optional[bool] = Field(None, description="Enable config-gated Gemini Batch API where supported")
+    enable_sam: Optional[bool] = Field(None, description="Enable client-optimized SAM 3 segmentation")
+    enable_bgm: Optional[bool] = Field(None, description="Enable optional background music generation")
+
+
 class CreateRunRequest(BaseModel):
-    topic: str = Field(..., description="Topic prompt or verbatim text")
-    verbatim_mode: bool = Field(False, description="Strict verbatim narration mode")
-    requested_parts: Optional[int] = Field(None, description="Number of sequential Parts (optional, auto-decided if None)")
+    topic: str = Field("", description="Topic prompt, verbatim script, or instructions")
+    verbatim_mode: bool = Field(False, description="Strict verbatim narration mode (script_editable=False)")
+    requested_parts: Optional[int] = Field(None, description="Optional number of Parts (auto-decided if None)")
+    input_folder: Optional[str] = Field(None, description="Optional local folder path containing mixed assets")
+    uploaded_files: Optional[List[str]] = Field(None, description="Optional uploaded file paths from /api/uploads")
+    upload_session_id: Optional[str] = Field(None, description="Optional staged upload session ID")
+    config_overrides: Optional[ConfigOverrides] = Field(None, description="Optional per-run feature toggles")
+
+
+class ReviseRunRequest(BaseModel):
+    feedback: str = Field("", description="Human revision instructions for Story Architect")
+    answers: Optional[Dict[str, str]] = Field(None, description="Answers to clarifying questions at HITL gate")
+    screenplay: Optional[list] = Field(None, description="Optional inline screenplay edits alongside feedback")
 
 
 class ApproveRunRequest(BaseModel):
-    approval_text: Optional[str] = Field("Approved. Proceed with video production and assembly.", description="Human approval message or feedback")
+    approval_text: Optional[str] = Field(
+        "Approved. Proceed with video production and assembly.",
+        description="Human approval message or notes",
+    )
     screenplay: Optional[list] = Field(None, description="Optional director-revised screenplay")
+
+
+class TranslateRequest(BaseModel):
+    run_id: Optional[str] = Field(None, description="Active run ID or historical output folder name")
+    folder_name: Optional[str] = Field(None, description="Historical output folder name inside output/")
+    video_path: Optional[str] = Field(None, description="Path or /output/... URL to a video file")
+    target_language: str = Field(..., description="Target language for dubbing & Unicode subtitles")
+    voice_name: Optional[str] = Field(None, description="Optional TTS voice override")
+    burn_subtitles: bool = Field(True, description="Whether to burn crisp Unicode subtitles onto translated video")
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+
+def _sanitize_upload_filename(filename: str) -> str:
+    """Strips directory components and unsafe characters from an uploaded filename."""
+    base = os.path.basename((filename or "file").replace("\\", "/"))
+    stem, ext = os.path.splitext(base)
+    safe_stem = re.sub(r"[^a-zA-Z0-9._\-]+", "_", stem).strip("._") or "upload"
+    safe_ext = re.sub(r"[^a-zA-Z0-9.]+", "", ext).lower()
+    return f"{safe_stem[:60]}{safe_ext}"
+
+
+def _resolve_upload_session_files(upload_session_id: str) -> List[str]:
+    """Resolves uploaded files strictly inside OUTPUT_DIR/_uploads/<upload_session_id>."""
+    if not upload_session_id or not re.fullmatch(r"[a-zA-Z0-9_\-]{4,64}", upload_session_id):
+        raise PathTraversalError(f"Invalid upload_session_id: '{upload_session_id}'")
+    uploads_root = Path(OUTPUT_DIR).resolve() / "_uploads"
+    session_dir = (uploads_root / upload_session_id).resolve()
+    try:
+        is_inside = session_dir.is_relative_to(uploads_root)
+    except AttributeError:
+        is_inside = os.path.commonpath([str(uploads_root), str(session_dir)]) == str(uploads_root)
+    if not is_inside or session_dir.parent != uploads_root:
+        raise PathTraversalError("Upload session path escapes uploads root.")
+    if not session_dir.is_dir():
+        return []
+    return [str(entry) for entry in sorted(session_dir.iterdir()) if entry.is_file()]
 
 
 # ---------------------------------------------------------------------------
@@ -72,50 +160,143 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "storyboard-ai-studio",
-        "output_dir": OUTPUT_DIR
+        "version": "2.0.0",
+        "output_dir": OUTPUT_DIR,
     }
 
 
 @app.get("/api/config")
 async def get_config():
-    """Returns active pipeline configurations."""
+    """Returns active v2 pipeline configurations (with backward-compatible fields)."""
+    return service.get_pipeline_config()
+
+
+@app.post("/api/uploads")
+async def upload_assets(files: List[UploadFile] = File(...)):
+    """
+    Multi-file upload endpoint supporting audio, PDF, DOCX, images, and video.
+    Stores files safely under output/_uploads/<session_id>/ with sanitized collision-free names.
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one file must be uploaded.")
+
+    upload_session_id = f"up_{uuid.uuid4().hex[:12]}"
+    session_dir = os.path.join(OUTPUT_DIR, "_uploads", upload_session_id)
+    os.makedirs(session_dir, exist_ok=True)
+
+    saved_files = []
+    for upload_file in files:
+        safe_name = _sanitize_upload_filename(upload_file.filename or "upload.bin")
+        ext = os.path.splitext(safe_name)[1].lower()
+        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            allowed_str = ", ".join(sorted(ALLOWED_UPLOAD_EXTENSIONS))
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext}' for '{upload_file.filename}'. Allowed: {allowed_str}",
+            )
+
+        unique_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
+        dest_path = os.path.join(session_dir, unique_name)
+        content = await upload_file.read()
+        with open(dest_path, "wb") as out_f:
+            out_f.write(content)
+
+        saved_files.append({
+            "original_name": upload_file.filename,
+            "saved_name": unique_name,
+            "path": dest_path,
+            "modality": classify_upload_modality(safe_name),
+            "size_bytes": len(content),
+        })
+
     return {
-        "model_name": config.MODEL_NAME,
-        "image_gen_model": config.IMAGE_GEN_MODEL,
-        "tts_model": config.TTS_MODEL,
-        "veo_model": config.VEO_MODEL,
-        "output_width": config.OUTPUT_WIDTH,
-        "output_height": config.OUTPUT_HEIGHT,
-        "enable_veo": config.ENABLE_VEO,
-        "veo_scope": config.VEO_SCOPE,
-        "enable_sam": config.ENABLE_SAM,
-        "max_parts": config.MAX_PARTS
+        "status": "SUCCESS",
+        "upload_session_id": upload_session_id,
+        "upload_dir": session_dir,
+        "files": saved_files,
     }
 
 
 @app.post("/api/runs")
 async def create_and_start_run(req: CreateRunRequest, background_tasks: BackgroundTasks):
     """
-    Creates a new storyboard run with a fresh timestamped directory in output/
-    and starts Turn 1 (Planning & Grounding -> HITL Review Gate).
+    Creates a new storyboard run with a unique per-run directory in output/
+    and starts Turn 1 (Ingestion, Planning & Grounding -> HITL Review Gate).
     """
-    if not req.topic or not req.topic.strip():
-        raise HTTPException(status_code=400, detail="Topic cannot be empty.")
+    uploaded_paths: List[str] = []
+    if req.upload_session_id:
+        try:
+            session_files = _resolve_upload_session_files(req.upload_session_id)
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if req.uploaded_files is None:
+            uploaded_paths.extend(session_files)
+
+    if req.uploaded_files is not None:
+        uploads_root = Path(OUTPUT_DIR).resolve() / "_uploads"
+        for file_path in req.uploaded_files:
+            if not file_path or "\x00" in file_path or ".." in Path(file_path).parts:
+                raise HTTPException(status_code=403, detail=f"Unsafe uploaded file path: '{file_path}'")
+            resolved = Path(file_path).resolve()
+            try:
+                in_uploads = resolved.is_relative_to(uploads_root)
+            except AttributeError:
+                in_uploads = os.path.commonpath([str(uploads_root), str(resolved)]) == str(uploads_root)
+            if not in_uploads:
+                raise HTTPException(status_code=403, detail=f"Uploaded file path outside uploads dir: '{file_path}'")
+            if resolved.is_file() and str(resolved) not in uploaded_paths:
+                uploaded_paths.append(str(resolved))
+
+    validated_folder: Optional[str] = None
+    if req.input_folder and req.input_folder.strip():
+        try:
+            validated_folder = resolve_safe_input_folder(req.input_folder)
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not os.path.isdir(validated_folder):
+            raise HTTPException(status_code=400, detail=f"Input folder does not exist: '{req.input_folder}'")
+
+    topic_clean = (req.topic or "").strip()
+    if not topic_clean and not uploaded_paths and not validated_folder:
+        raise HTTPException(status_code=400, detail="Topic, uploaded files, or input_folder must be provided.")
+
+    if not topic_clean:
+        topic_clean = (
+            f"Storyboard from {os.path.basename(validated_folder)}"
+            if validated_folder
+            else f"Storyboard from {len(uploaded_paths)} uploaded asset(s)"
+        )
+
+    overrides_dict: Dict[str, object] = {}
+    if req.config_overrides is not None:
+        raw_ov = req.config_overrides.model_dump(exclude_none=True)
+        if "video_resolution" in raw_ov and raw_ov["video_resolution"] not in ("360p", "720p"):
+            raise HTTPException(status_code=400, detail="video_resolution must be '360p' or '720p'.")
+        if "grid_layout" in raw_ov and raw_ov["grid_layout"] not in VALID_GRID_LAYOUTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"grid_layout must be one of {list(VALID_GRID_LAYOUTS)}.",
+            )
+        overrides_dict = raw_ov
 
     run = service.create_run(
-        topic=req.topic.strip(),
+        topic=topic_clean,
         verbatim_mode=req.verbatim_mode,
-        requested_parts=req.requested_parts
+        requested_parts=req.requested_parts,
+        input_folder=validated_folder,
+        uploaded_files=uploaded_paths,
+        config_overrides=overrides_dict,
+        output_base_dir=OUTPUT_DIR,
     )
 
-    # Launch Turn 1 in background task
     background_tasks.add_task(service.start_turn_1, run)
 
     return {
         "status": "ACCEPTED",
         "run_id": run.run_id,
         "folder_name": run.folder_name,
-        "output_dir": run.output_dir
+        "output_dir": run.output_dir,
+        "config_overrides": run.config_overrides,
     }
 
 
@@ -125,13 +306,69 @@ async def list_runs():
     return service.list_runs()
 
 
+@app.get("/api/runs/{run_id:path}/cost")
+async def get_run_cost_breakdown(run_id: str):
+    """
+    Returns live or final itemized cost_report.json breakdown
+    (by scene, agent, modality, total USD, USD/min) for an active run or historical folder.
+    """
+    try:
+        return service.get_run_cost(run_id, output_base_dir=OUTPUT_DIR)
+    except PathTraversalError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @app.get("/api/runs/{run_id}")
 async def get_run_details(run_id: str):
-    """Returns complete state, logs, screenplay, and generated assets for a run."""
+    """Returns complete state, logs, screenplay, asset plan, and generated assets for a run."""
     run = service.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
     return run.to_dict()
+
+
+@app.post("/api/runs/{run_id}/revise")
+async def revise_run(run_id: str, req: ReviseRunRequest, background_tasks: BackgroundTasks):
+    """
+    Multi-turn HITL Revision Gate:
+    Forwards director feedback and clarifying-question answers to the planning session
+    so Story Architect revises the screenplay before approval.
+    """
+    run = service.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+    if run.status != "AWAITING_APPROVAL":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Run '{run_id}' cannot be revised in state '{run.status}'. Must be in 'AWAITING_APPROVAL'.",
+        )
+
+    has_feedback = bool(req.feedback and req.feedback.strip())
+    has_answers = bool(req.answers and any(str(v).strip() for v in req.answers.values()))
+    has_screenplay = bool(req.screenplay and len(req.screenplay) > 0)
+    if not (has_feedback or has_answers or has_screenplay):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide revision feedback, clarifying answers, or screenplay edits.",
+        )
+
+    background_tasks.add_task(
+        service.revise_run,
+        run,
+        req.feedback,
+        req.answers,
+        req.screenplay,
+    )
+
+    return {
+        "status": "ACCEPTED",
+        "run_id": run_id,
+        "revision_round": run.revision_round + 1,
+        "message": "Revision feedback forwarded to Story Architect.",
+    }
 
 
 @app.post("/api/runs/{run_id}/approve")
@@ -147,22 +384,21 @@ async def approve_run(run_id: str, req: ApproveRunRequest, background_tasks: Bac
     if run.status != "AWAITING_APPROVAL":
         raise HTTPException(
             status_code=400,
-            detail=f"Run '{run_id}' cannot be approved in state '{run.status}'. Must be in 'AWAITING_APPROVAL'."
+            detail=f"Run '{run_id}' cannot be approved in state '{run.status}'. Must be in 'AWAITING_APPROVAL'.",
         )
 
-    # Launch Turn 2 in background task
-    background_tasks.add_task(service.approve_and_start_turn_2, run, req.approval_text, req.screenplay)
+    background_tasks.add_task(service.approve_and_start_turn_2, run, req.approval_text or "", req.screenplay)
 
     return {
         "status": "ACCEPTED",
         "run_id": run_id,
-        "message": "Screenplay approved. Video production loop initiated."
+        "message": "Screenplay approved. Video production loop initiated.",
     }
 
 
 @app.post("/api/runs/{run_id}/cancel")
 async def cancel_run(run_id: str):
-    """Halts execution of an active run."""
+    """Halts execution of an active run and stops its folder watcher."""
     run = service.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
@@ -175,7 +411,7 @@ async def cancel_run(run_id: str):
 async def stream_run_events(run_id: str, request: Request):
     """
     Server-Sent Events (SSE) stream for real-time logs, new asset alerts,
-    HITL approval gates, and video completion notifications.
+    HITL review/revision gates, and video completion notifications.
     """
     run = service.get_run(run_id)
     if not run:
@@ -185,29 +421,30 @@ async def stream_run_events(run_id: str, request: Request):
     run.subscribers.append(queue)
 
     async def event_generator():
-        # First send initial catchup state
         initial_msg = {
             "type": "init",
-            "data": run.to_dict()
+            "data": run.to_dict(),
         }
         yield f"event: {initial_msg['type']}\ndata: {json.dumps(initial_msg['data'])}\n\n"
 
-        # Also send existing logs
         for log_entry in run.logs:
             yield f"event: log\ndata: {json.dumps(log_entry)}\n\n"
 
-        # Catchup completed parts if any
         if run.parts_status:
+            total_parts = run.effective_total_parts
             for p_num, p_data in run.parts_status.items():
-                yield f"event: part_completed\ndata: {json.dumps({'part_number': p_num, 'total_parts': run.requested_parts, 'part_summary': p_data})}\n\n"
+                payload = {"part_number": p_num, "total_parts": total_parts, "part_summary": p_data}
+                yield f"event: part_completed\ndata: {json.dumps(payload)}\n\n"
 
-        # If already waiting at HITL gate, resend hitl_gate event
         if run.status == "AWAITING_APPROVAL":
             hitl_event = {
                 "prompt_message": run.hitl_message,
                 "screenplay": run.screenplay,
+                "clarifying_questions": run.clarifying_questions,
+                "asset_plan": run.asset_plan,
+                "revision_round": run.revision_round,
                 "topic": run.topic,
-                "parts_count": len(run.screenplay)
+                "parts_count": len(run.screenplay),
             }
             yield f"event: hitl_gate\ndata: {json.dumps(hitl_event)}\n\n"
 
@@ -216,7 +453,6 @@ async def stream_run_events(run_id: str, request: Request):
                 if await request.is_disconnected():
                     break
                 try:
-                    # Timeout to yield keepalive comment every 15s
                     msg = await asyncio.wait_for(queue.get(), timeout=15.0)
                     yield f"event: {msg['type']}\ndata: {json.dumps(msg['data'])}\n\n"
                 except asyncio.TimeoutError:
@@ -231,41 +467,97 @@ async def stream_run_events(run_id: str, request: Request):
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
-        }
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
-@app.get("/api/history")
-async def list_history():
-    """Lists historical output folders in output/ directory."""
-    return service.list_history_folders()
+# ---------------------------------------------------------------------------
+# Translation Endpoints
+# ---------------------------------------------------------------------------
 
+@app.post("/api/translate")
+async def translate_video_endpoint(req: TranslateRequest, background_tasks: BackgroundTasks):
+    """
+    Initiates a TranslationAgent flow for an existing run/folder or validated video path.
+    Reuses `master_clean.mp4` and `transcript.json` automatically (0 re-transcription calls)
+    when translating an existing Storyboard AI run.
+    """
+    if not (req.run_id or req.folder_name or req.video_path):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least one of 'run_id', 'folder_name', or 'video_path'.",
+        )
+    if not req.target_language or not req.target_language.strip():
+        raise HTTPException(status_code=400, detail="target_language cannot be empty.")
 
-@app.get("/api/history/{folder_name}")
-async def get_history_folder_details(folder_name: str):
-    """Returns all assets inside a historical folder."""
-    target_dir = os.path.join(OUTPUT_DIR, folder_name)
-    if not os.path.exists(target_dir) or not os.path.isdir(target_dir):
-        raise HTTPException(status_code=404, detail=f"Folder '{folder_name}' not found.")
+    try:
+        job = service.create_translation_job(
+            target_language=req.target_language.strip(),
+            run_id=req.run_id,
+            folder_name=req.folder_name,
+            video_path=req.video_path,
+            voice_name=req.voice_name,
+            burn_subtitles=req.burn_subtitles,
+            output_base_dir=OUTPUT_DIR,
+        )
+    except PathTraversalError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    files = os.listdir(target_dir)
-    assets = []
-    watcher = service.create_run("temp", False, 1).watcher
-    watcher.folder_path = target_dir
-
-    for fname in sorted(files):
-        fpath = os.path.join(target_dir, fname)
-        if os.path.isfile(fpath):
-            size = os.path.getsize(fpath)
-            cat_info = watcher._categorize_file(fname, fpath, size)
-            assets.append(cat_info)
+    background_tasks.add_task(service.execute_translation, job, OUTPUT_DIR)
 
     return {
-        "folder_name": folder_name,
-        "total_files": len(files),
-        "assets": assets
+        "status": "ACCEPTED",
+        "job_id": job.job_id,
+        "target_language": job.target_language,
+        "source_folder": job.source_folder,
+        "source_video": job.source_video,
+        "reused_transcript": job.reused_transcript,
     }
+
+
+@app.get("/api/translate")
+async def list_translation_jobs():
+    """Lists all translation jobs created in the current server session."""
+    return service.list_translations()
+
+
+@app.get("/api/translate/{job_id}")
+async def get_translation_job(job_id: str):
+    """Returns status, output URLs, and cost info for a translation job."""
+    job = service.get_translation_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Translation job '{job_id}' not found.")
+    return job.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# Read-Only History Endpoints (Strict Path-Traversal Protection)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/history")
+async def list_history():
+    """Lists historical output folders in output/ directory (pure read-only)."""
+    return service.list_history_folders(output_base_dir=OUTPUT_DIR)
+
+
+@app.get("/api/history/{folder_name:path}")
+async def get_history_folder_details(folder_name: str):
+    """
+    Pure read-only history loader returning manifest.json, cost_report.json, transcript metadata,
+    and categorized media files inside a historical output folder.
+    Strictly blocks path traversal ('..', absolute paths, nested paths, escapes).
+    """
+    try:
+        return service.load_history_folder(folder_name, output_base_dir=OUTPUT_DIR)
+    except PathTraversalError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 # Mount Static Frontend
@@ -275,6 +567,7 @@ app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 
 def main():
     import uvicorn
+
     port = int(os.getenv("PORT", "8080"))
     host = os.getenv("HOST", "0.0.0.0")
     print(f"Starting Storyboard AI Studio on http://localhost:{port}")

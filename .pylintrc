@@ -1,0 +1,60 @@
+[MAIN]
+# Allow running pylint cleanly from either repo root or storyboard-agent/.
+init-hook=import os, sys; _c = os.getcwd(); _a = os.path.join(_c, "storyboard-agent"); _b = os.path.dirname(_c); _t = os.path.join(_c, "storyboard-agent", "tests"); _ = (os.path.isdir(_a) and _a not in sys.path and sys.path.insert(0, _a)); _ = (os.path.isdir(_t) and _t not in sys.path and sys.path.insert(0, _t)); _ = (_c not in sys.path and sys.path.insert(0, _c)); _ = (os.path.isdir(os.path.join(_b, "core")) and _b not in sys.path and sys.path.insert(0, _b))
+
+ignore=.git,.venv,__pycache__,output,.cache,genai-pipeline,sam3-hosting
+ignore-patterns=^\.#
+jobs=0
+persistent=yes
+py-version=3.10
+
+[MESSAGES CONTROL]
+# Keep all errors (E), fatal (F), and real warnings (W) enabled!
+# Disable only noisy refactor/style hints that conflict with Pydantic v2 / ADK / test fixtures.
+disable=
+    too-few-public-methods,
+    too-many-arguments,
+    too-many-locals,
+    too-many-instance-attributes,
+    too-many-branches,
+    too-many-statements,
+    too-many-return-statements,
+    too-many-public-methods,
+    too-many-lines,
+    duplicate-code,
+    fixme,
+    missing-module-docstring,
+    missing-class-docstring,
+    missing-function-docstring,
+    import-outside-toplevel,
+    unnecessary-ellipsis
+
+[REPORTS]
+output-format=colorized
+reports=no
+score=yes
+
+[FORMAT]
+max-line-length=120
+indent-string='    '
+expected-line-ending-format=
+
+[BASIC]
+good-names=i,j,k,n,x,y,w,h,f,fd,fp,id,db,dt,ts,qs,ok,cv,im,ax,bg,fg,sr,hz,ms,s,v,k,e,ex,logger,app,cfg,ctx,req,res,out,ret,url,uri,fps,wpm,usd,sam,tts,bgm,srt,wav,mp4,png,jpg,svg,pdf
+
+[DESIGN]
+max-parents=10
+
+[TYPECHECK]
+ignored-modules=cv2,fitz,PIL,moviepy,google.genai,google.adk,docx,ddgs
+ignored-classes=FieldInfo,BaseModel,ConfigDict
+
+[SIMILARITIES]
+min-similarity-lines=10
+ignore-comments=yes
+ignore-docstrings=yes
+ignore-imports=yes
+
+[VARIABLES]
+ignored-argument-names=_.*|^ignored_|^unused_
+dummy-variables-rgx=_+$|(_[a-zA-Z0-9_]*[a-zA-Z0-9]+?$)|dummy|^ignored_|^unused_

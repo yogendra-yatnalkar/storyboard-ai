@@ -1,226 +1,1160 @@
+"""Storyboard Grid Generation, Border-Stripped CV Slicing & Vision Grid QA.
+
+Restores the crisp whiteboard + selective-color prompt DNA (pure #FFFFFF
+dry-erase background, bold black marker outlines, flat minimalist strokes,
+1-2 vibrant selective-color focal accents per panel, ZERO hands/arms/markers,
+ZERO cross-hatching/shading, ZERO panel numbers).
+
+Key v2 upgrades:
+- Supports both ``3x2`` (6 panels, default) and ``2x2`` (4 native 16:9 panels)
+  layouts via ``StoryboardConfig`` or explicit ``layout`` override.
+- Border-stripped CV slicer using ``cv2.threshold(gray, 200)`` + ``RETR_EXTERNAL``
+  with inward >=1.5% / >=8px frame crop and clean gutter/geometric fallback.
+- Completely removes the old destructive top-left 12%x15% corner eraser.
+- Outputs collision-free ``uuid8`` 16:9 panels (default 1280x720) inside active
+  ``RunContext.work_dir`` via Lanczos4 + gentle unsharp mask.
+- Includes ``evaluate_grid_quality(...)`` powered by ``gemini-4-helium`` (medium)
+  to verify panel count, absence of hands/artifacts, and flag panels needing
+  vector SVG callout enhancement.
 """
-3x2 Grid Storyboard Generation and Computer Vision Slicing Tool.
-Generates a 6-panel comic storyboard grid (3 cols x 2 rows) in 1 API call,
-then slices and rescales all 6 panels to 16:9 Landscape (1920x1080).
-"""
+
+from __future__ import annotations
+
+import json
+import logging
 import os
-import time
-from typing import List, Optional
+import re
+import uuid
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
 import cv2
 import numpy as np
-from PIL import Image
+from google.genai import types
+from pydantic import BaseModel, Field
 
-from config import WHITEBOARD_OUTLINE_STYLE, OUTPUT_WIDTH, OUTPUT_HEIGHT
-from state import ScenePlan
+from core.config import StoryboardConfig
+from core.cost_engine import RunCostLedger, get_current_ledger
+from core.model_registry import ModelCapabilityRegistry, get_model_registry
+from core.run_context import RunContext, get_current_config, get_current_run_context
+from cost_tracker import tracker
 from . import utils
-from .image_gen_tool import image_gen_tool_fn
+from .image_gen_tool import generate_image
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SELECTIVE_COLORS: Tuple[str, str] = (
+    "crimson red (#C62828)",
+    "warm gold (#D4A017)",
+)
+
+LAYOUT_PRESETS: Dict[str, Tuple[int, int]] = {
+    "2x2": (2, 2),  # 2 columns x 2 rows = 4 full-bleed native 16:9 panels (RV2 default)
+    "3x3": (3, 3),  # 3 columns x 3 rows = 9 full-bleed native 16:9 panels
+    "3x2": (2, 3),  # 3 columns x 2 rows = 6 panels (compact/legacy)
+}
+
+_POSITION_LABELS: Dict[Tuple[int, int], Tuple[str, ...]] = {
+    (2, 2): (
+        "top-left",
+        "top-right",
+        "bottom-left",
+        "bottom-right",
+    ),
+    (3, 3): (
+        "top-left",
+        "top-center",
+        "top-right",
+        "middle-left",
+        "center",
+        "middle-right",
+        "bottom-left",
+        "bottom-center",
+        "bottom-right",
+    ),
+    (2, 3): (
+        "top-left",
+        "top-center",
+        "top-right",
+        "bottom-left",
+        "bottom-center",
+        "bottom-right",
+    ),
+}
+
+
+class PanelQualityAssessment(BaseModel):
+    """Per-panel Vision QA findings from ``evaluate_grid_quality``."""
+
+    panel_number: int = Field(ge=1)
+    has_hands_or_tools: bool = False
+    has_artifacts: bool = False
+    has_panel_number: bool = False
+    detected_text: str = ""
+    text_quality_score: int = Field(default=10, ge=0, le=10)
+    needs_svg_overlay: bool = False
+    recommended_callout_text: Optional[str] = None
+    recommended_subtitle: Optional[str] = None
+    whitespace_box_pct: Optional[Dict[str, float]] = None
+    suggested_callout: Optional[Dict[str, Any]] = None
+    notes: str = ""
+
+
+class GridQualityReport(BaseModel):
+    """Structured Vision QA report returned by ``evaluate_grid_quality``."""
+
+    passed: bool = True
+    expected_panel_count: int = Field(ge=1)
+    detected_panel_count: int = Field(ge=0)
+    has_hands_or_tools: bool = False
+    has_panel_numbers: bool = False
+    has_grid_artifacts: bool = False
+    overall_score: int = Field(default=10, ge=0, le=10)
+    issues: List[str] = Field(default_factory=list)
+    panels_needing_svg_overlay: List[int] = Field(default_factory=list)
+    panel_assessments: List[PanelQualityAssessment] = Field(default_factory=list)
+    model_id: str = "gemini-4-helium"
+    error: Optional[str] = None
+
+
+def resolve_grid_layout(
+    layout: Optional[str] = None,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+    config: Optional[StoryboardConfig] = None,
+) -> Tuple[int, int]:
+    """Resolves ``(rows, cols)`` supporting ``2x2`` (RV2 default), ``3x3``, and ``3x2``."""
+    if layout is not None:
+        key = layout.strip().lower().replace(" ", "")
+        if key in LAYOUT_PRESETS:
+            return LAYOUT_PRESETS[key]
+        match = re.fullmatch(r"(\d+)x(\d+)", key)
+        if match:
+            # Layout strings follow WxH convention ("3x2" = 3 cols x 2 rows)
+            parsed_cols, parsed_rows = int(match.group(1)), int(match.group(2))
+            if parsed_rows >= 1 and parsed_cols >= 1:
+                return (parsed_rows, parsed_cols)
+        raise ValueError(
+            f"Unsupported grid layout '{layout}'. Expected '2x2', '3x3', '3x2', or '<cols>x<rows>'."
+        )
+
+    if rows is not None and cols is not None:
+        if rows < 1 or cols < 1:
+            raise ValueError(f"Grid rows and cols must be >= 1, got ({rows}, {cols}).")
+        return (int(rows), int(cols))
+
+    cfg = config or get_current_config()
+    cfg_layout = getattr(cfg.image_gen, "grid_layout", None)
+    cfg_rows = int(getattr(cfg.image_gen, "grid_rows", 2))
+    cfg_cols = int(getattr(cfg.image_gen, "grid_cols", 2))
+
+    if rows is None and cols is None and isinstance(cfg_layout, str):
+        layout_key = cfg_layout.strip().lower().replace(" ", "")
+        if layout_key in LAYOUT_PRESETS:
+            preset_r, preset_c = LAYOUT_PRESETS[layout_key]
+            # Honor explicit grid_rows/grid_cols overrides if they form another known layout
+            if (cfg_rows, cfg_cols) == (preset_r, preset_c):
+                return (preset_r, preset_c)
+            if (cfg_rows, cfg_cols) in LAYOUT_PRESETS.values():
+                return (cfg_rows, cfg_cols)
+            return (preset_r, preset_c)
+
+    eff_rows = int(rows) if rows is not None else cfg_rows
+    eff_cols = int(cols) if cols is not None else cfg_cols
+    return (max(1, eff_rows), max(1, eff_cols))
+
+
+def _panel_position_label(idx: int, rows: int, cols: int) -> str:
+    preset = _POSITION_LABELS.get((rows, cols))
+    if preset and idx < len(preset):
+        return preset[idx]
+    row_idx = idx // cols + 1
+    col_idx = idx % cols + 1
+    return f"row {row_idx}, col {col_idx}"
+
+
+def _extract_panel_entries(
+    scene_plan: Any,
+    panel_count: int,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Normalizes a ``ScenePlan``, dict, or sequence of visual strings into panel dicts."""
+    scene_desc = ""
+    raw_panels: List[Any] = []
+
+    if isinstance(scene_plan, dict):
+        scene_desc = str(scene_plan.get("description") or scene_plan.get("visual_setup") or "")
+        raw_panels = list(scene_plan.get("panels") or [])
+    elif isinstance(scene_plan, (list, tuple)):
+        raw_panels = list(scene_plan)
+    else:
+        scene_desc = str(
+            getattr(scene_plan, "description", "")
+            or getattr(scene_plan, "visual_setup", "")
+            or ""
+        )
+        raw_panels = list(getattr(scene_plan, "panels", None) or [])
+
+    normalized: List[Dict[str, Any]] = []
+    for idx in range(panel_count):
+        if idx < len(raw_panels):
+            item = raw_panels[idx]
+            if isinstance(item, str):
+                normalized.append({"panel_number": idx + 1, "visual_description": item})
+            elif isinstance(item, dict):
+                normalized.append(
+                    {
+                        "panel_number": idx + 1,
+                        "visual_description": str(
+                            item.get("visual_description")
+                            or item.get("description")
+                            or f"Sequential whiteboard story beat {idx + 1}"
+                        ),
+                        "selective_color_focus": item.get("selective_color_focus"),
+                        "text_banner": item.get("text_banner") or item.get("text_overlay"),
+                    }
+                )
+            else:
+                normalized.append(
+                    {
+                        "panel_number": idx + 1,
+                        "visual_description": str(
+                            getattr(item, "visual_description", "")
+                            or f"Sequential whiteboard story beat {idx + 1}"
+                        ),
+                        "selective_color_focus": getattr(item, "selective_color_focus", None),
+                        "text_banner": getattr(item, "text_banner", None)
+                        or getattr(item, "text_overlay", None),
+                    }
+                )
+        else:
+            fallback_ctx = f" for {scene_desc[:60]}" if scene_desc else ""
+            normalized.append(
+                {
+                    "panel_number": idx + 1,
+                    "visual_description": f"Sequential action progression beat {idx + 1}{fallback_ctx}",
+                    "selective_color_focus": None,
+                    "text_banner": None,
+                }
+            )
+    return scene_desc, normalized
+
+
+def _normalize_color_bible(
+    color_bible: Optional[Any],
+) -> Optional[Dict[str, str]]:
+    """Normalizes a Color Bible dict or model into clean primary/secondary hex + name fields."""
+    if color_bible is None:
+        return None
+    raw: Dict[str, Any]
+    if isinstance(color_bible, Mapping):
+        raw = dict(color_bible)
+    elif hasattr(color_bible, "model_dump"):
+        raw = color_bible.model_dump()
+    else:
+        raw = {
+            "primary_hex": getattr(color_bible, "primary_hex", None),
+            "primary_name": getattr(color_bible, "primary_name", None),
+            "secondary_hex": getattr(color_bible, "secondary_hex", None),
+            "secondary_name": getattr(color_bible, "secondary_name", None),
+        }
+
+    p_hex = str(raw.get("primary_hex") or "").strip().upper()
+    s_hex = str(raw.get("secondary_hex") or "").strip().upper()
+    if not p_hex and not s_hex:
+        return None
+    return {
+        "primary_hex": p_hex or "#C62828",
+        "primary_name": str(raw.get("primary_name") or "primary accent").strip(),
+        "secondary_hex": s_hex or p_hex or "#D4A017",
+        "secondary_name": str(raw.get("secondary_name") or "secondary accent").strip(),
+    }
+
+
+def _color_bible_to_selective_colors(color_bible: Optional[Any]) -> Optional[Tuple[str, ...]]:
+    norm = _normalize_color_bible(color_bible)
+    if not norm:
+        return None
+    primary = f"{norm['primary_name']} ({norm['primary_hex']})"
+    secondary = f"{norm['secondary_name']} ({norm['secondary_hex']})"
+    if norm["secondary_hex"] == norm["primary_hex"] and norm["secondary_name"] == norm["primary_name"]:
+        return (primary,)
+    return (primary, secondary)
+
+
+def build_grid_prompt(
+    scene_plan: Any,
+    reference_image_paths: Optional[Sequence[str]] = None,
+    layout: Optional[str] = None,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+    selective_colors: Optional[Sequence[str]] = None,
+    color_bible: Optional[Dict[str, str]] = None,
+    style_override: Optional[str] = None,
+    config: Optional[StoryboardConfig] = None,
+) -> str:
+    """Constructs the whiteboard + selective-color storyboard grid prompt.
+
+    Preserves the Phase-0 9.8/10 prompt DNA: pure #FFFFFF dry-erase background,
+    bold black marker outlines, flat minimalist strokes, 1-2 vibrant selective-color
+    focal elements per panel (pinned to ``color_bible`` hexes when provided), ZERO
+    hands/arms/markers/pens, ZERO cross-hatching or heavy shading, and ZERO panel numbers.
+    """
+    eff_rows, eff_cols = resolve_grid_layout(
+        layout=layout, rows=rows, cols=cols, config=config
+    )
+    panel_count = eff_rows * eff_cols
+    layout_tag = f"{eff_cols}x{eff_rows}"
+
+    bible_colors = _color_bible_to_selective_colors(color_bible)
+    if selective_colors:
+        colors = tuple(selective_colors)
+    elif bible_colors:
+        colors = bible_colors
+    else:
+        colors = DEFAULT_SELECTIVE_COLORS
+    color_phrase = " and ".join(colors[:2])
+
+    _, panels = _extract_panel_entries(scene_plan, panel_count=panel_count)
+
+    panel_lines: List[str] = []
+    for idx, panel in enumerate(panels):
+        pos = _panel_position_label(idx, eff_rows, eff_cols)
+        desc = panel["visual_description"].strip()
+        extra_parts: List[str] = []
+        if panel.get("selective_color_focus"):
+            extra_parts.append(f"Selective color focal accent: {panel['selective_color_focus']}.")
+        if panel.get("text_banner"):
+            extra_parts.append(
+                f'Include a clean hand-drawn whiteboard title banner reading "{panel["text_banner"]}".'
+            )
+        suffix = f" {' '.join(extra_parts)}" if extra_parts else ""
+        panel_lines.append(f"- {pos.title()} (Cell {idx + 1}): {desc}{suffix}")
+
+    ref_section = ""
+    if reference_image_paths:
+        ref_section = (
+            "CHARACTER & SUBJECT CONSISTENCY: Use the attached reference image(s) for facial "
+            "features, historical attire, architecture, and iconic silhouettes consistently "
+            f"across all {panel_count} panels, rendered strictly in the whiteboard marker style.\n\n"
+        )
+
+    extra_style = f"{style_override.strip()}\n" if style_override else ""
+    native_hint = (
+        "Each cell is a FULL-BLEED 16:9 widescreen landscape frame — compose wide horizontal "
+        "scenes filling edge-to-edge across the entire width of every 16:9 cell with ZERO "
+        "cramped square vignettes and ZERO empty left/right vertical side margins. "
+        if eff_rows == eff_cols
+        else ""
+    )
+
+    return (
+        f"Create a master {layout_tag} whiteboard storyboard grid ({eff_cols} columns x "
+        f"{eff_rows} rows = exactly {panel_count} rectangular panels) separated by clean, wide "
+        f"pure-white gutters (#FFFFFF) on a pure white canvas. {native_hint}"
+        "Strictly DO NOT draw panel index numbers like '1', '1.', 'P1', 'P2', or 'Panel 1' "
+        "anywhere inside or outside the panels.\n\n"
+        f"{ref_section}"
+        "WHITEBOARD + SELECTIVE-COLOR ART STYLE (CRITICAL):\n"
+        "- Pure #FFFFFF dry-erase whiteboard background — zero gray washes, zero parchment tint.\n"
+        "- Crisp, bold black dry-erase marker outlines with flat, minimalist hand-drawn strokes.\n"
+        f"- SELECTIVE COLOR RULE: Keep the drawing primarily black ink on pure white, applying "
+        f"1-2 vibrant flat selective-color focal accents per panel ({color_phrase}) to draw the "
+        "viewer's eye to the key subject or action.\n"
+        "- STRICT NEGATIVE RULES: ZERO human hands, ZERO human arms, ZERO markers, ZERO pens, "
+        "ZERO pencils or drawing tools. ZERO cross-hatching, ZERO gradients, ZERO heavy shading, "
+        "ZERO muddy watercolor fills, and ZERO photorealistic textures.\n"
+        f"{extra_style}\n"
+        "COMPOSITION & NEGATIVE SPACE:\n"
+        "- Maintain generous pure-white negative space and clear silhouette separation around "
+        "every character and focal object so scenes read cleanly and animate smoothly.\n"
+        "- Include stylized whiteboard title banners ONLY when explicitly requested in a cell; "
+        "otherwise leave clean breathing room.\n\n"
+        f"THE {panel_count} SEQUENTIAL PANELS:\n"
+        + "\n".join(panel_lines)
+    )
+
+
+def generate_storyboard_grid(
+    scene_plan: Any,
+    reference_image_paths: Optional[Sequence[str]] = None,
+    layout: Optional[str] = None,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+    selective_colors: Optional[Sequence[str]] = None,
+    color_bible: Optional[Dict[str, str]] = None,
+    style_override: Optional[str] = None,
+    output_dir: Optional[str] = None,
+    image_size: Optional[str] = None,
+    client: Any = None,
+    config: Optional[StoryboardConfig] = None,
+    run_context: Optional[RunContext] = None,
+    scene_id: Optional[str] = None,
+) -> Optional[str]:
+    """Generates a 2x2 (4-panel), 3x3 (9-panel), or 3x2 (6-panel) whiteboard storyboard grid."""
+    eff_rows, eff_cols = resolve_grid_layout(
+        layout=layout, rows=rows, cols=cols, config=config
+    )
+    grid_prompt = build_grid_prompt(
+        scene_plan=scene_plan,
+        reference_image_paths=reference_image_paths,
+        rows=eff_rows,
+        cols=eff_cols,
+        selective_colors=selective_colors,
+        color_bible=color_bible,
+        style_override=style_override,
+        config=config,
+    )
+    scene_num = (
+        scene_plan.get("scene_number")
+        if isinstance(scene_plan, dict)
+        else getattr(scene_plan, "scene_number", None)
+    )
+    eff_scene_id = scene_id or (f"scene_{scene_num}" if scene_num is not None else None)
+    prefix = f"grid_{eff_cols}x{eff_rows}"
+    if scene_num is not None:
+        prefix = f"scene_{scene_num}_{prefix}"
+
+    logger.info(
+        "[GridPanelTool] Generating %dx%d storyboard grid (scene=%s)...",
+        eff_cols,
+        eff_rows,
+        eff_scene_id or "custom",
+    )
+    result = generate_image(
+        prompt=grid_prompt,
+        reference_image_paths=reference_image_paths,
+        image_size=image_size,
+        output_dir=output_dir,
+        filename_prefix=prefix,
+        enforce_whiteboard_guard=False,  # Grid prompt already embeds strict whiteboard rules
+        client=client,
+        config=config,
+        run_context=run_context,
+        scene_id=eff_scene_id,
+        agent_name="grid_panel_tool",
+    )
+    return result.image_path
+
+
+def generate_storyboard_grid_2x2(
+    scene_plan: Any,
+    reference_image_paths: Optional[List[str]] = None,
+    color_bible: Optional[Dict[str, str]] = None,
+    output_dir: Optional[str] = None,
+    client: Any = None,
+    config: Optional[StoryboardConfig] = None,
+    run_context: Optional[RunContext] = None,
+) -> Optional[str]:
+    """Generates a full-bleed 2x2 (4 native 16:9 panel) storyboard grid."""
+    return generate_storyboard_grid(
+        scene_plan=scene_plan,
+        reference_image_paths=reference_image_paths,
+        layout="2x2",
+        color_bible=color_bible,
+        output_dir=output_dir,
+        client=client,
+        config=config,
+        run_context=run_context,
+    )
 
 
 def generate_storyboard_grid_3x2(
-    scene_plan: ScenePlan,
-    reference_image_paths: Optional[List[str]] = None
+    scene_plan: Any,
+    reference_image_paths: Optional[List[str]] = None,
+    color_bible: Optional[Dict[str, str]] = None,
+    output_dir: Optional[str] = None,
+    client: Any = None,
+    config: Optional[StoryboardConfig] = None,
+    run_context: Optional[RunContext] = None,
 ) -> Optional[str]:
-    """
-    Generates a 3x2 comic grid containing 6 sequential visual story panels using Gemini 3.1 Flash Image.
-    Conditioned on up to 2 reference images for character/entity continuity.
-    """
-    panels = scene_plan.panels
-    if len(panels) < 6:
-        # Pad with default panels if needed
-        from state import PanelPlan
-        for i in range(len(panels) + 1, 7):
-            panels.append(
-                PanelPlan(
-                    panel_number=i,
-                    narration_beat="",
-                    visual_description=f"Sequential action progression beat {i} for {scene_plan.description[:60]}"
-                )
-            )
-
-    panels_desc_str = ""
-    panel_positions = [
-        "top-left", "top-center", "top-right",
-        "bottom-left", "bottom-center", "bottom-right"
-    ]
-    for idx, p in enumerate(panels[:6]):
-        pos = panel_positions[idx]
-        panels_desc_str += f"Grid cell {idx + 1} ({pos}): {p.visual_description}\n"
-
-    ref_instructions = ""
-    if reference_image_paths and len(reference_image_paths) > 0:
-        ref_instructions = (
-            "CRITICAL CHARACTER CONSISTENCY: The attached reference images depict the key historical subjects. "
-            "Maintain their facial structure, historical costume, turban, and attributes consistently across all 6 panels. "
-        )
-
-    grid_prompt = (
-        f"A master 3x2 comic storyboard grid featuring exactly 6 clear rectangular story panels (3 columns x 2 rows) "
-        f"separated by clean, wide white gutters on a pure white canvas.\n\n"
-        f"{ref_instructions}"
-        f"COMPOSITION & SPACING GUIDELINES:\n"
-        f"- Clear Negative Space & Object Separation: Maintain distinct gaps and clean breathing room between characters, "
-        f"figures, horses, and foreground/background elements. Avoid crowded overlapping blobs so each subject has clean, "
-        f"isolated silhouettes and distinct contours for SAM segmentation.\n"
-        f"- In-Scene Text & Story Typography: Where appropriate, enrich each panel with stylish comic-book lettering, "
-        f"narrative banner captions, historical date/location tags (e.g. 'Delhi, 1707', 'Battle of Jajau', 'Deccan Frontier'), "
-        f"short character dialogue balloons, or bold hand-drawn action sound effects (e.g. 'CLASH', 'CHARGE'). "
-        f"(Strictly DO NOT draw panel index numbers like 'P1', 'P2', or 'Panel 1' in the corners).\n\n"
-        f"Visual style: Vibrant graphic novel illustration with crisp bold black ink contours "
-        f"and rich watercolor/marker fills on pure white background.\n\n"
-        f"The 6 sequential narrative scenes are:\n"
-        f"{panels_desc_str}"
+    """Backward-compatible 3x2 (6-panel) storyboard grid generator."""
+    return generate_storyboard_grid(
+        scene_plan=scene_plan,
+        reference_image_paths=reference_image_paths,
+        layout="3x2",
+        color_bible=color_bible,
+        output_dir=output_dir,
+        client=client,
+        config=config,
+        run_context=run_context,
     )
 
-    print(f"[GridPanelTool] Generating 3x2 storyboard grid for Scene #{scene_plan.scene_number}...")
-    grid_image_path = image_gen_tool_fn(
-        prompt=grid_prompt,
-        reference_image_paths=reference_image_paths
-    )
-    return grid_image_path
+
+# ---------------------------------------------------------------------------
+# Border-Stripped Computer Vision Grid Slicer (ZERO Top-Left Corner Eraser!)
+# ---------------------------------------------------------------------------
 
 
-def _detect_panel_bounding_boxes(img: np.ndarray) -> Optional[List[tuple]]:
+def _find_gutters_1d(ink_profile: np.ndarray, expected_splits: int) -> List[int]:
+    """Finds clean whitespace gutter centers along a 1D ink density profile."""
+    length = len(ink_profile)
+    splits: List[int] = []
+    for idx in range(1, expected_splits + 1):
+        center = int(length * idx / (expected_splits + 1))
+        radius = max(1, int(length * 0.08))
+        low_idx = max(0, center - radius)
+        high_idx = min(length, center + radius)
+        window = ink_profile[low_idx:high_idx]
+        if len(window) == 0:
+            splits.append(center)
+        else:
+            splits.append(low_idx + int(np.argmin(window)))
+    return splits
+
+
+def _strip_residual_frame_border(crop: np.ndarray) -> np.ndarray:
+    """Safely trims residual thin black frame border rows/cols (<=3% per edge)."""
+    height, width = crop.shape[:2]
+    if height < 24 or width < 24:
+        return crop
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    dark = gray < 200
+    top, bottom, left, right = 0, height, 0, width
+
+    max_y = max(2, int(height * 0.03))
+    max_x = max(2, int(width * 0.03))
+
+    while top < max_y and float(np.mean(dark[top, :])) > 0.50:
+        top += 1
+    while bottom > height - max_y and float(np.mean(dark[bottom - 1, :])) > 0.50:
+        bottom -= 1
+    while left < max_x and float(np.mean(dark[:, left])) > 0.50:
+        left += 1
+    while right > width - max_x and float(np.mean(dark[:, right - 1])) > 0.50:
+        right -= 1
+
+    if bottom - top < 12 or right - left < 12:
+        return crop
+    return crop[top:bottom, left:right]
+
+
+def _detect_panel_bounding_boxes(
+    img: np.ndarray,
+    rows: int = 2,
+    cols: int = 3,
+) -> Optional[List[Tuple[int, int, int, int]]]:
+    """Detects exact ``rows * cols`` rectangular panel frames via external contours.
+
+    Uses ``cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)`` + ``RETR_EXTERNAL``
+    and returns boxes ordered row-major (left-to-right, top-to-bottom).
     """
-    Detects exactly 6 rectangular panel bounding boxes using contour analysis.
-    Returns sorted list of (x, y, w, h) boxes ordered:
-    Panel 1 (top-left), Panel 2 (top-center), Panel 3 (top-right),
-    Panel 4 (bottom-left), Panel 5 (bottom-center), Panel 6 (bottom-right).
-    """
-    H, W, _ = img.shape
-    total_area = float(W * H)
+    height, width = img.shape[:2]
+    total_area = float(width * height)
+    expected_count = rows * cols
+    if total_area <= 0 or expected_count <= 0:
+        return None
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    _, thresh = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY_INV)
-
+    _, thresh = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    candidates = []
+
+    min_area = (0.35 / expected_count) * total_area
+    max_area = (1.55 / expected_count) * total_area
+
+    candidates: List[Tuple[int, int, int, int]] = []
     for cnt in contours:
-        x, y, w, h = cv2.boundingRect(cnt)
-        area = w * h
-        # A valid 3x2 panel is roughly 5% to 30% of total image area
-        if 0.05 * total_area < area < 0.32 * total_area:
-            candidates.append((x, y, w, h))
+        rect_x, rect_y, rect_w, rect_h = cv2.boundingRect(cnt)
+        area = float(rect_w * rect_h)
+        if min_area < area < max_area:
+            candidates.append((rect_x, rect_y, rect_w, rect_h))
 
-    if len(candidates) == 6:
-        # Sort into top row (row 0) and bottom row (row 1)
-        # Bounding box centers in Y
-        row_split = H / 2.0
-        top_row = [b for b in candidates if (b[1] + b[3] / 2.0) < row_split]
-        bot_row = [b for b in candidates if (b[1] + b[3] / 2.0) >= row_split]
+    if len(candidates) > expected_count:
+        # Keep the largest expected_count candidates if stray border noise appeared
+        candidates.sort(key=lambda box: box[2] * box[3], reverse=True)
+        candidates = candidates[:expected_count]
 
-        if len(top_row) == 3 and len(bot_row) == 3:
-            # Sort each row left-to-right by x coordinate
-            top_row.sort(key=lambda b: b[0])
-            bot_row.sort(key=lambda b: b[0])
-            return top_row + bot_row
+    if len(candidates) != expected_count:
+        return None
 
-    return None
+    # Sort all boxes by vertical center, then partition into ``rows`` horizontal bands
+    candidates.sort(key=lambda box: box[1] + box[3] / 2.0)
+    ordered: List[Tuple[int, int, int, int]] = []
+    for row_idx in range(rows):
+        band = candidates[row_idx * cols : (row_idx + 1) * cols]
+        if len(band) != cols:
+            return None
+        band.sort(key=lambda box: box[0])
+        ordered.extend(band)
+
+    # Sanity verify monotonic row Y-centers across bands
+    for row_idx in range(rows - 1):
+        upper_max_y = max(b[1] + b[3] / 2.0 for b in ordered[row_idx * cols : (row_idx + 1) * cols])
+        lower_min_y = min(
+            b[1] + b[3] / 2.0 for b in ordered[(row_idx + 1) * cols : (row_idx + 2) * cols]
+        )
+        if upper_max_y >= lower_min_y:
+            return None
+
+    return ordered
+
+
+def _resolve_slice_output_dir(
+    output_dir: Optional[str],
+    run_context: Optional[RunContext],
+) -> str:
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+        return os.path.abspath(output_dir)
+    ctx = run_context or get_current_run_context()
+    if ctx is not None:
+        ctx.ensure_dirs()
+        return os.path.abspath(str(ctx.work_dir))
+    fallback = utils.get_output_dir()
+    os.makedirs(fallback, exist_ok=True)
+    return os.path.abspath(fallback)
+
+
+def lift_near_white_paper_floor(
+    img: np.ndarray,
+    ramp_start: int = 215,
+    white_floor: int = 235,
+) -> np.ndarray:
+    """Smoothly lifts near-white paper backgrounds (>= ``white_floor``) to pure #FFFFFF.
+
+    Uses the minimum BGR channel per pixel so saturated selective colors (e.g., gold
+    #D4A017, crimson #C62828, indigo) and all black ink strokes remain completely
+    untouched, while off-white paper tints like #F6F6F2 blend smoothly to (255, 255, 255)
+    across ``[ramp_start, white_floor]`` with zero pillarbox seam against #FFFFFF padding.
+    """
+    if img.size == 0:
+        return img
+    low = float(max(0, min(254, ramp_start)))
+    high = float(max(low + 1.0, min(255, white_floor)))
+
+    img_f = img.astype(np.float32)
+    min_channel = np.min(img_f, axis=2) if img_f.ndim == 3 else img_f
+    alpha = np.clip((min_channel - low) / (high - low), 0.0, 1.0)
+    if img_f.ndim == 3:
+        alpha = alpha[:, :, np.newaxis]
+
+    lifted = img_f + alpha * (255.0 - img_f)
+    return np.clip(np.rint(lifted), 0.0, 255.0).astype(np.uint8)
+
+
+def slice_grid_into_panels(
+    grid_image_path: str,
+    output_dir: Optional[str] = None,
+    target_width: Optional[int] = None,
+    target_height: Optional[int] = None,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+    layout: Optional[str] = None,
+    full_bleed: Optional[bool] = None,
+    config: Optional[StoryboardConfig] = None,
+    run_context: Optional[RunContext] = None,
+) -> List[str]:
+    """Slices a 2x2, 3x3, or 3x2 storyboard grid into borderless 16:9 panels on pure #FFFFFF.
+
+    - For native 16:9 layouts (``2x2`` = 4 panels, ``3x3`` = 9 panels), defaults to
+      ``full_bleed=True``: scales edge-to-edge (scale-to-cover + exact center crop)
+      directly onto 100% full-bleed ``1280x720`` landscape with ZERO side margins!
+    - For ``3x2`` (6 panels), preserves full vertical framing onto pure ``#FFFFFF``
+      with ``lift_near_white_paper_floor`` eliminating any pillarbox seam.
+    - Uses ``cv2.threshold(gray, 200)`` + ``RETR_EXTERNAL`` panel box detection with
+      >=1.5% / >=8px inward cropping (gutter fallback when unframed), Lanczos4 +
+      gentle unsharp mask, and NEVER erases top-left panel artwork.
+    """
+    if not grid_image_path or not os.path.isfile(grid_image_path):
+        logger.error("[GridPanelTool] Grid image not found at '%s'.", grid_image_path)
+        return []
+
+    ctx = run_context or get_current_run_context()
+    cfg = config or (ctx.config if ctx is not None else get_current_config())
+    eff_rows, eff_cols = resolve_grid_layout(
+        layout=layout, rows=rows, cols=cols, config=cfg
+    )
+    eff_full_bleed = (eff_rows == eff_cols) if full_bleed is None else bool(full_bleed)
+    eff_width = int(target_width if target_width is not None else cfg.execution.output_width)
+    eff_height = int(target_height if target_height is not None else cfg.execution.output_height)
+    out_dir = _resolve_slice_output_dir(output_dir=output_dir, run_context=ctx)
+
+    img = cv2.imread(grid_image_path)
+    if img is None:
+        logger.error("[GridPanelTool] OpenCV could not read image '%s'.", grid_image_path)
+        return []
+
+    img_h, img_w = img.shape[:2]
+    detected_boxes = _detect_panel_bounding_boxes(img, rows=eff_rows, cols=eff_cols)
+    crops: List[np.ndarray] = []
+
+    if detected_boxes:
+        logger.info(
+            "[GridPanelTool] Adaptive CV detected exact %d panel frames (%dx%d).",
+            len(detected_boxes),
+            eff_cols,
+            eff_rows,
+        )
+        for box_x, box_y, box_w, box_h in detected_boxes:
+            # Crop >=1.5% and >=8px inward inside the black frame to yield borderless panels
+            pad_x = max(8, int(round(box_w * 0.015)))
+            pad_y = max(8, int(round(box_h * 0.015)))
+            pad_x = min(pad_x, max(1, (box_w - 12) // 2))
+            pad_y = min(pad_y, max(1, (box_h - 12) // 2))
+            raw_crop = img[
+                box_y + pad_y : box_y + box_h - pad_y,
+                box_x + pad_x : box_x + box_w - pad_x,
+            ]
+            crops.append(_strip_residual_frame_border(raw_crop))
+    else:
+        logger.info(
+            "[GridPanelTool] Geometric gutter fallback slicing (%dx%d).",
+            eff_cols,
+            eff_rows,
+        )
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        ink = (gray < 220).astype(np.float32)
+        col_splits = _find_gutters_1d(ink.mean(axis=0), expected_splits=eff_cols - 1)
+        row_splits = _find_gutters_1d(ink.mean(axis=1), expected_splits=eff_rows - 1)
+        x_edges = [0] + col_splits + [img_w]
+        y_edges = [0] + row_splits + [img_h]
+
+        for row_idx in range(eff_rows):
+            for col_idx in range(eff_cols):
+                row_y0, row_y1 = y_edges[row_idx], y_edges[row_idx + 1]
+                col_x0, col_x1 = x_edges[col_idx], x_edges[col_idx + 1]
+                cell_w, cell_h = col_x1 - col_x0, row_y1 - row_y0
+                inset_x = min(max(8, int(round(cell_w * 0.015))), max(1, (cell_w - 12) // 2))
+                inset_y = min(max(8, int(round(cell_h * 0.015))), max(1, (cell_h - 12) // 2))
+                raw_crop = img[
+                    row_y0 + inset_y : row_y1 - inset_y,
+                    col_x0 + inset_x : col_x1 - inset_x,
+                ]
+                crops.append(_strip_residual_frame_border(raw_crop))
+
+    panel_paths: List[str] = []
+    slice_token = uuid.uuid4().hex[:8]
+
+    for panel_idx, crop in enumerate(crops, start=1):
+        crop_h, crop_w = crop.shape[:2]
+        if crop_h <= 10 or crop_w <= 10:
+            logger.warning(
+                "[GridPanelTool] Skipping panel %d: crop too small (%dx%d).",
+                panel_idx,
+                crop_w,
+                crop_h,
+            )
+            continue
+
+        if eff_full_bleed:
+            # 100% full-bleed 16:9 widescreen fill (no artificial 95% shrink border!)
+            scale = max(eff_width / float(crop_w), eff_height / float(crop_h))
+            scaled_w = max(eff_width, int(round(crop_w * scale)))
+            scaled_h = max(eff_height, int(round(crop_h * scale)))
+            resized_full = cv2.resize(
+                crop, (scaled_w, scaled_h), interpolation=cv2.INTER_LANCZOS4
+            )
+            crop_x0 = (scaled_w - eff_width) // 2
+            crop_y0 = (scaled_h - eff_height) // 2
+            framed = resized_full[
+                crop_y0 : crop_y0 + eff_height, crop_x0 : crop_x0 + eff_width
+            ]
+            blurred = cv2.GaussianBlur(framed, (0, 0), sigmaX=1.2)
+            sharpened = cv2.addWeighted(framed, 1.22, blurred, -0.22, 0)
+            canvas = lift_near_white_paper_floor(sharpened)
+        else:
+            # Aspect-preserving fit onto pure #FFFFFF 16:9 canvas (e.g. 3x2 cells)
+            scale = min(eff_width / float(crop_w), eff_height / float(crop_h))
+            new_w = max(1, min(eff_width, int(round(crop_w * scale))))
+            new_h = max(1, min(eff_height, int(round(crop_h * scale))))
+
+            resized = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+            blurred = cv2.GaussianBlur(resized, (0, 0), sigmaX=1.2)
+            sharpened = cv2.addWeighted(resized, 1.22, blurred, -0.22, 0)
+            clean_panel = lift_near_white_paper_floor(sharpened)
+
+            canvas = np.full((eff_height, eff_width, 3), 255, dtype=np.uint8)
+            x_offset = (eff_width - new_w) // 2
+            y_offset = (eff_height - new_h) // 2
+            canvas[y_offset : y_offset + new_h, x_offset : x_offset + new_w] = clean_panel
+
+        panel_filename = f"panel_{slice_token}_{panel_idx}.png"
+        panel_path = os.path.abspath(os.path.join(out_dir, panel_filename))
+        cv2.imwrite(panel_path, canvas)
+        panel_paths.append(panel_path)
+
+    return panel_paths
+
+
+def slice_2x2_grid_into_panels(
+    grid_image_path: str,
+    output_dir: Optional[str] = None,
+    target_width: Optional[int] = None,
+    target_height: Optional[int] = None,
+    config: Optional[StoryboardConfig] = None,
+    run_context: Optional[RunContext] = None,
+) -> List[str]:
+    """Slices a 2x2 grid into 4 full-bleed 16:9 widescreen landscape panels."""
+    return slice_grid_into_panels(
+        grid_image_path=grid_image_path,
+        output_dir=output_dir,
+        target_width=target_width,
+        target_height=target_height,
+        rows=2,
+        cols=2,
+        full_bleed=True,
+        config=config,
+        run_context=run_context,
+    )
 
 
 def slice_3x2_grid_into_panels(
     grid_image_path: str,
     output_dir: Optional[str] = None,
-    target_width: int = OUTPUT_WIDTH,
-    target_height: int = OUTPUT_HEIGHT
+    target_width: Optional[int] = None,
+    target_height: Optional[int] = None,
+    config: Optional[StoryboardConfig] = None,
+    run_context: Optional[RunContext] = None,
 ) -> List[str]:
+    """Backward-compatible wrapper slicing a 3x2 grid into 6 borderless 16:9 panels."""
+    return slice_grid_into_panels(
+        grid_image_path=grid_image_path,
+        output_dir=output_dir,
+        target_width=target_width,
+        target_height=target_height,
+        rows=2,
+        cols=3,
+        config=config,
+        run_context=run_context,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Vision Grid QA Helper (gemini-4-helium, thinking_level="medium")
+# ---------------------------------------------------------------------------
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _detect_image_mime(path: str) -> str:
+    low = path.lower()
+    if low.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if low.endswith(".webp"):
+        return "image/webp"
+    return "image/png"
+
+
+def evaluate_grid_quality(
+    grid_image_path: Optional[str] = None,
+    panel_image_paths: Optional[Sequence[str]] = None,
+    expected_panel_count: Optional[int] = None,
+    expected_texts: Optional[Dict[int, str]] = None,
+    panel_narrations: Optional[Sequence[str]] = None,
+    target_language: str = "english",
+    color_bible: Optional[Dict[str, str]] = None,
+    proactive_callouts: bool = True,
+    client: Any = None,
+    config: Optional[StoryboardConfig] = None,
+    run_context: Optional[RunContext] = None,
+    scene_id: Optional[str] = None,
+    agent_name: str = "grid_vision_qa",
+) -> GridQualityReport:
+    """Evaluates storyboard grid / panel quality via ``gemini-4-helium`` (medium).
+
+    Checks:
+    1. Exact panel count matches expected count (4 for 2x2, 6 for 3x2, 9 for 3x3).
+    2. Absence of forbidden human hands, arms, markers/pens, panel numbers, or
+       frame-bleed artifacts.
+    3. Missing/mangled in-image text AND (when ``proactive_callouts=True``)
+       proactively suggests 0-1 crisp, tasteful keyword/date/title vector ``<svg>``
+       callout in ``target_language`` placed inside open ``#FFFFFF`` whitespace
+       styled with ``color_bible`` hex colors.
     """
-    Slices a 3x2 grid image into 6 individual panels using Computer Vision.
-    Uses adaptive contour bounding box detection if available, with geometric fallback.
-    Centers each panel on a pure white 16:9 canvas (1920x1080) and saves.
-    
-    Returns:
-        List of 6 file paths: [panel_1.png, ..., panel_6.png]
-    """
-    if not grid_image_path or not os.path.exists(grid_image_path):
-        print(f"[GridPanelTool] Error: Grid image not found at '{grid_image_path}'.")
-        return []
+    ctx = run_context or get_current_run_context()
+    cfg = config or (ctx.config if ctx is not None else get_current_config())
+    registry: ModelCapabilityRegistry = (
+        ctx.model_registry if ctx is not None else get_model_registry()
+    )
+    ledger: Optional[RunCostLedger] = (
+        ctx.ledger if ctx is not None else get_current_ledger()
+    )
 
-    if output_dir is None:
-        output_dir = utils.get_output_dir()
-    os.makedirs(output_dir, exist_ok=True)
+    eff_expected = expected_panel_count or (
+        len(panel_image_paths) if panel_image_paths else cfg.image_gen.panels_per_scene
+    )
+    qa_model = cfg.models.vision_qa
+    qa_thinking = cfg.models.vision_qa_thinking_level
+    norm_bible = _normalize_color_bible(color_bible)
+    eff_lang = (target_language or (ctx.target_language if ctx is not None else "english")).strip().lower() or "english"
 
-    # Read image with OpenCV
-    img = cv2.imread(grid_image_path)
-    if img is None:
-        print(f"[GridPanelTool] Error: OpenCV could not read image '{grid_image_path}'.")
-        return []
+    image_paths: List[Tuple[str, str]] = []
+    if grid_image_path and os.path.isfile(grid_image_path):
+        image_paths.append(("full_grid", grid_image_path))
+    if panel_image_paths:
+        for idx, p_path in enumerate(panel_image_paths, start=1):
+            if p_path and os.path.isfile(p_path):
+                image_paths.append((f"panel_{idx}", p_path))
 
-    H, W, _ = img.shape
-    print(f"[GridPanelTool] Slicing grid image ({W}x{H}) into 6 panels (3 columns x 2 rows)...")
+    if not image_paths:
+        return GridQualityReport(
+            passed=False,
+            expected_panel_count=eff_expected,
+            detected_panel_count=0,
+            overall_score=0,
+            issues=["No readable grid or panel image supplied for Vision QA."],
+            model_id=qa_model,
+            error="No readable images provided.",
+        )
 
-    # Try adaptive contour detection first
-    detected_boxes = _detect_panel_bounding_boxes(img)
-    if detected_boxes:
-        print(f"[GridPanelTool] Adaptive CV: Detected exact 6 panel bounding boxes!")
-    else:
-        print(f"[GridPanelTool] Geometric Fallback: Slicing by uniform 3x2 grid coordinates.")
+    active_client = client if client is not None else utils.client
+    if active_client is None:
+        return GridQualityReport(
+            passed=False,
+            expected_panel_count=eff_expected,
+            detected_panel_count=0,
+            overall_score=0,
+            issues=["GenAI client not configured for Vision QA."],
+            model_id=qa_model,
+            error="GEMINI_API_KEY / GenAI client not configured.",
+        )
 
-    panel_paths = []
-    timestamp = int(time.time())
+    expected_text_hint = ""
+    if expected_texts:
+        lines = [f"  - Panel {num}: \"{txt}\"" for num, txt in sorted(expected_texts.items())]
+        expected_text_hint = "Expected panel titles/banners (if requested):\n" + "\n".join(lines) + "\n\n"
 
-    col_width = W / 3.0
-    row_height = H / 2.0
-    inset_x = int(col_width * 0.03)
-    inset_y = int(row_height * 0.03)
+    narration_hint = ""
+    if panel_narrations:
+        narr_lines = [
+            f"  - Panel {idx}: {str(beat).strip()}"
+            for idx, beat in enumerate(panel_narrations, start=1)
+            if str(beat).strip()
+        ]
+        if narr_lines:
+            narration_hint = (
+                f"Spoken narration beats (target language: {eff_lang}):\n"
+                + "\n".join(narr_lines)
+                + "\n\n"
+            )
 
-    for idx in range(6):
-        panel_idx = idx + 1
-        if detected_boxes:
-            bx, by, bw, bh = detected_boxes[idx]
-            # Strip 2% inner gutter margin from detected box
-            pad_x = int(bw * 0.02)
-            pad_y = int(bh * 0.02)
-            crop = img[by + pad_y : by + bh - pad_y, bx + pad_x : bx + bw - pad_x]
-        else:
-            r = idx // 3
-            c = idx % 3
-            y_start = int(r * row_height) + inset_y
-            y_end = int((r + 1) * row_height) - inset_y
-            x_start = int(c * col_width) + inset_x
-            x_end = int((c + 1) * col_width) - inset_x
-            crop = img[y_start:y_end, x_start:x_end]
+    bible_hint = ""
+    default_accent_hex = "#C62828"
+    if norm_bible:
+        default_accent_hex = norm_bible["primary_hex"]
+        bible_hint = (
+            f"Story Color Bible: primary={norm_bible['primary_name']} ({norm_bible['primary_hex']}), "
+            f"secondary={norm_bible['secondary_name']} ({norm_bible['secondary_hex']}).\n\n"
+        )
 
-        crop_h, crop_w, _ = crop.shape
-        if crop_h <= 10 or crop_w <= 10:
-            print(f"[GridPanelTool] Warning: Panel {panel_idx} crop too small ({crop_w}x{crop_h}).")
-            continue
+    proactive_directive = ""
+    if proactive_callouts:
+        proactive_directive = (
+            "5. PROACTIVE VECTOR SVG CALLOUTS (0 or 1 per panel): For each panel that has generous "
+            "open #FFFFFF whitespace (especially upper corners or top band) AND lacks clean baked text, "
+            "proactively propose a crisp, high-impact 2-4 word keyword/date/title callout in "
+            f"'{eff_lang}' (native script, e.g. Marathi Devanagari if marathi) inside 'suggested_callout' "
+            f"using accent color '{default_accent_hex}'. Set 'suggested_callout' to null whenever a panel "
+            "is already visually full or already displays clear legible text — never clutter!\n"
+        )
 
-        # Clean any stray text/label in the top-left corner (e.g. 'P1', 'P6')
-        top_h = int(crop_h * 0.12)
-        top_w = int(crop_w * 0.15)
-        corner = crop[:top_h, :top_w]
-        corner_gray = cv2.cvtColor(corner, cv2.COLOR_BGR2GRAY)
-        dark_pixel_ratio = np.mean(corner_gray < 200)
-        # If there is small isolated dark text (between 0.5% and 25% of the corner patch), whiten it out
-        if 0.005 < dark_pixel_ratio < 0.28:
-            crop[:top_h, :top_w] = 255
-            print(f"  [Panel {panel_idx}] Cleaned stray corner label ({dark_pixel_ratio*100:.1f}% ink)")
+    image_inventory = ", ".join(label for label, _ in image_paths)
+    prompt = (
+        "You are a strict whiteboard storyboard visual quality inspector.\n"
+        f"Attached images ({len(image_paths)}): {image_inventory}.\n"
+        f"Expected total panels: {eff_expected}.\n"
+        f"Target language for any callout text: {eff_lang}.\n\n"
+        f"{expected_text_hint}"
+        f"{narration_hint}"
+        f"{bible_hint}"
+        "Inspect carefully for:\n"
+        "1. Exact panel count.\n"
+        "2. Any forbidden human hands, arms, markers, pens, or drawing tools.\n"
+        "3. Any unwanted panel index numbers ('1', 'P1', 'Panel 1') or dark border bleed.\n"
+        "4. Missing, misspelled, blurry, or mangled in-image text that should be fixed or "
+        "enhanced with a clean vector SVG callout overlay (provide a clean whitespace_box_pct "
+        "{x, y, w, h} in percentages 0-100 where an SVG callout fits without touching ink).\n"
+        f"{proactive_directive}\n"
+        "Return ONLY valid JSON with exact schema:\n"
+        "{\n"
+        '  "detected_panel_count": <int>,\n'
+        '  "has_hands_or_tools": <bool>,\n'
+        '  "has_panel_numbers": <bool>,\n'
+        '  "has_grid_artifacts": <bool>,\n'
+        '  "overall_score": <int 1-10>,\n'
+        '  "issues": [<string>, ...],\n'
+        '  "panels_needing_svg_overlay": [<1-based int>, ...],\n'
+        '  "panel_assessments": [\n'
+        "    {\n"
+        '      "panel_number": <int>,\n'
+        '      "has_hands_or_tools": <bool>,\n'
+        '      "has_artifacts": <bool>,\n'
+        '      "has_panel_number": <bool>,\n'
+        '      "detected_text": "<string>",\n'
+        '      "text_quality_score": <int 0-10>,\n'
+        '      "needs_svg_overlay": <bool>,\n'
+        '      "recommended_callout_text": "<string or null>",\n'
+        '      "recommended_subtitle": "<string or null>",\n'
+        '      "whitespace_box_pct": {"x": 5, "y": 4, "w": 48, "h": 14},\n'
+        '      "suggested_callout": {\n'
+        '        "text": "<2-4 word punchy keyword/date/title in target language>",\n'
+        '        "subtitle": "<optional short subtitle or null>",\n'
+        '        "x_pct": 5.0,\n'
+        '        "y_pct": 4.0,\n'
+        '        "max_width_pct": 42.0,\n'
+        '        "style": "card",\n'
+        f'        "color": "{default_accent_hex}",\n'
+        f'        "language": "{eff_lang}"\n'
+        "      },\n"
+        '      "notes": "<string>"\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
 
-        # Scale to fit within target 16:9 canvas (1920x1080) with pure white background
-        scale = min((target_width * 0.95) / crop_w, (target_height * 0.95) / crop_h)
-        new_w = int(crop_w * scale)
-        new_h = int(crop_h * scale)
+    contents: List[Any] = [prompt]
+    for _, img_path in image_paths:
+        with open(img_path, "rb") as handle:
+            contents.append(
+                types.Part.from_bytes(
+                    data=handle.read(),
+                    mime_type=_detect_image_mime(img_path),
+                )
+            )
 
-        # High-definition Lanczos upscaling (eliminates blurriness from INTER_AREA)
-        resized_crop = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+    gen_config = registry.build_generate_content_config(
+        model_id=qa_model,
+        thinking_level=qa_thinking,
+        response_mime_type="application/json",
+        temperature=0.1,
+    )
 
-        # Apply unsharp mask edge enhancement to restore crisp line art
-        gaussian = cv2.GaussianBlur(resized_crop, (0, 0), sigmaX=1.5)
-        sharpened_crop = cv2.addWeighted(resized_crop, 1.35, gaussian, -0.35, 0)
+    try:
+        response = active_client.models.generate_content(
+            model=qa_model,
+            contents=contents,
+            config=gen_config,
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning("[GridPanelTool] Vision QA call failed: %s", exc)
+        return GridQualityReport(
+            passed=False,
+            expected_panel_count=eff_expected,
+            detected_panel_count=0,
+            overall_score=0,
+            issues=[f"Vision QA request failed: {exc}"],
+            model_id=qa_model,
+            error=str(exc),
+        )
 
-        # Create pure white 16:9 canvas
-        canvas = np.full((target_height, target_width, 3), 255, dtype=np.uint8)
+    usage_meta = getattr(response, "usage_metadata", None)
+    if ledger is not None and usage_meta is not None:
+        ledger.record_llm_usage(
+            model_id=qa_model,
+            usage_metadata=usage_meta,
+            agent_name=agent_name,
+            scene_id=scene_id,
+        )
+    elif usage_meta is not None:
+        tracker.record_usage_metadata(usage_meta, model_id=qa_model)
 
-        # Center resized panel on canvas
-        x_offset = (target_width - new_w) // 2
-        y_offset = (target_height - new_h) // 2
-        canvas[y_offset : y_offset + new_h, x_offset : x_offset + new_w] = sharpened_crop
+    raw_text = _strip_json_fences(getattr(response, "text", "") or "")
+    try:
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("Vision QA response JSON is not an object.")
+    except (json.JSONDecodeError, ValueError) as exc:
+        return GridQualityReport(
+            passed=False,
+            expected_panel_count=eff_expected,
+            detected_panel_count=0,
+            overall_score=0,
+            issues=[f"Invalid Vision QA JSON: {exc}"],
+            model_id=qa_model,
+            error=str(exc),
+        )
 
-        panel_filename = f"panel_{timestamp}_{panel_idx}.png"
-        panel_path = os.path.join(output_dir, panel_filename)
-        cv2.imwrite(panel_path, canvas)
+    assessments: List[PanelQualityAssessment] = []
+    for raw_item in parsed.get("panel_assessments") or []:
+        if isinstance(raw_item, dict):
+            try:
+                assessment = PanelQualityAssessment.model_validate(raw_item)
+                if assessment.suggested_callout and isinstance(assessment.suggested_callout, dict):
+                    sugg = dict(assessment.suggested_callout)
+                    if str(sugg.get("text") or "").strip():
+                        sugg.setdefault("color", default_accent_hex)
+                        sugg.setdefault("language", eff_lang)
+                        sugg.setdefault("style", "card")
+                        assessment = assessment.model_copy(update={"suggested_callout": sugg})
+                    else:
+                        assessment = assessment.model_copy(update={"suggested_callout": None})
+                assessments.append(assessment)
+            except Exception:  # pylint: disable=broad-exception-caught
+                continue
 
-        panel_paths.append(os.path.abspath(panel_path))
-        print(f"  [Panel {panel_idx}] Extracted & framed to 16:9 -> {panel_filename}")
+    detected_count = int(parsed.get("detected_panel_count", len(assessments) or eff_expected))
+    has_hands = bool(parsed.get("has_hands_or_tools", False)) or any(
+        item.has_hands_or_tools for item in assessments
+    )
+    has_numbers = bool(parsed.get("has_panel_numbers", False)) or any(
+        item.has_panel_number for item in assessments
+    )
+    has_artifacts = bool(parsed.get("has_grid_artifacts", False)) or any(
+        item.has_artifacts for item in assessments
+    )
+    overall_score = max(0, min(10, int(parsed.get("overall_score", 8))))
+    issues = [str(item) for item in (parsed.get("issues") or []) if item]
 
-    return panel_paths
+    svg_panels_set = {
+        int(num)
+        for num in (parsed.get("panels_needing_svg_overlay") or [])
+        if not isinstance(num, bool) and isinstance(num, (int, float)) and int(num) >= 1
+    }
+    for item in assessments:
+        if item.needs_svg_overlay or (proactive_callouts and item.suggested_callout):
+            svg_panels_set.add(item.panel_number)
+
+    if detected_count != eff_expected:
+        issues.append(
+            f"Panel count mismatch: detected {detected_count}, expected {eff_expected}."
+        )
+    if has_hands:
+        issues.append("Forbidden hands/arms/drawing tools detected in grid.")
+
+    passed = (
+        detected_count == eff_expected
+        and not has_hands
+        and not has_grid_blocker(has_artifacts, overall_score)
+    )
+
+    return GridQualityReport(
+        passed=passed,
+        expected_panel_count=eff_expected,
+        detected_panel_count=detected_count,
+        has_hands_or_tools=has_hands,
+        has_panel_numbers=has_numbers,
+        has_grid_artifacts=has_artifacts,
+        overall_score=overall_score,
+        issues=issues,
+        panels_needing_svg_overlay=sorted(svg_panels_set),
+        panel_assessments=assessments,
+        model_id=qa_model,
+    )
+
+
+def has_grid_blocker(has_grid_artifacts: bool, overall_score: int) -> bool:
+    """Returns True when grid artifacts or low visual score require regeneration."""
+    return bool(has_grid_artifacts and overall_score < 6) or overall_score < 5
+
+
+__all__ = [
+    "DEFAULT_SELECTIVE_COLORS",
+    "GridQualityReport",
+    "LAYOUT_PRESETS",
+    "PanelQualityAssessment",
+    "build_grid_prompt",
+    "evaluate_grid_quality",
+    "generate_storyboard_grid",
+    "generate_storyboard_grid_2x2",
+    "generate_storyboard_grid_3x2",
+    "lift_near_white_paper_floor",
+    "resolve_grid_layout",
+    "slice_2x2_grid_into_panels",
+    "slice_3x2_grid_into_panels",
+    "slice_grid_into_panels",
+]
