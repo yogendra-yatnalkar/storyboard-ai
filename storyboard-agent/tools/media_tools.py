@@ -1686,6 +1686,141 @@ def generate_video_veo_tool_fn(
         return None
 
 
+def composite_svg_overlay_on_video(
+    video_path: Union[str, Path],
+    overlay_rgba_png: Union[str, Path],
+    output_path: Optional[Union[str, Path]] = None,
+    fade_in_start_sec: float = 0.0,
+    fade_in_dur_sec: float = 0.35,
+    fade_out_dur_sec: float = 0.20,
+    fps: int = DEFAULT_FPS,
+) -> Optional[str]:
+    """Composite a native transparent RGBA SVG callout PNG onto ``video_path``.
+
+    Keeps artwork 100% text-free through 360p Omni video diffusion and applies
+    razor-sharp native ``1280x720`` vector typography *post-video* with smooth
+    alpha fade-in/fade-out at unified ``24 fps yuv420p``, preserving any audio
+    stream losslessly (``-c:a copy``).
+    """
+    vid_str = str(video_path)
+    ov_str = str(overlay_rgba_png)
+    if not os.path.isfile(vid_str):
+        logger.error("SVG overlay composite error: video not found at %s", vid_str)
+        return None
+    if not os.path.isfile(ov_str):
+        logger.error("SVG overlay composite error: overlay PNG not found at %s", ov_str)
+        return None
+
+    if output_path is not None:
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved_out = os.path.abspath(str(target))
+    else:
+        resolved_out = utils.unique_artifact_path(
+            prefix="svg_comp",
+            ext="mp4",
+            use_work_dir=True,
+        )
+
+    out_parent = os.path.dirname(resolved_out)
+    same_path = os.path.abspath(vid_str) == resolved_out
+    render_path = (
+        utils.unique_artifact_path(prefix="svg_comp_tmp", ext="mp4", output_dir=out_parent)
+        if same_path
+        else resolved_out
+    )
+
+    video_dur = utils.get_video_duration(vid_str)
+    has_audio = utils.has_audio_stream(vid_str)
+    eff_fps = max(1, int(fps or DEFAULT_FPS))
+
+    start_s = max(0.0, float(fade_in_start_sec or 0.0))
+    if video_dur > 0.0:
+        start_s = min(start_s, max(0.0, video_dur - 0.10))
+    in_dur = max(0.0, float(fade_in_dur_sec or 0.0))
+    out_dur = max(0.0, float(fade_out_dur_sec or 0.0))
+
+    ov_steps: List[str] = ["format=rgba"]
+    if in_dur > 0.01:
+        ov_steps.append(f"fade=t=in:st={start_s:.4f}:d={in_dur:.4f}:alpha=1")
+    elif start_s > 0.01:
+        ov_steps.append(f"fade=t=in:st={start_s:.4f}:d=0.0400:alpha=1")
+
+    if out_dur > 0.01 and video_dur > (start_s + in_dur + 0.05):
+        eff_out_dur = min(out_dur, max(0.04, video_dur - (start_s + in_dur)))
+        out_start = max(start_s + in_dur, video_dur - eff_out_dur)
+        ov_steps.append(f"fade=t=out:st={out_start:.4f}:d={eff_out_dur:.4f}:alpha=1")
+
+    filter_complex = (
+        "[1:v][0:v]scale2ref=flags=lanczos[ov_sz][base_v];"
+        f"[ov_sz]{','.join(ov_steps)}[ov_fade];"
+        "[base_v][ov_fade]overlay=0:0:shortest=1:format=auto,format=yuv420p[outv]"
+    )
+
+    ov_input_args: List[str] = ["-loop", "1", "-framerate", str(eff_fps)]
+    if video_dur > 0.0:
+        ov_input_args.extend(["-t", f"{video_dur + 0.25:.4f}"])
+    ov_input_args.extend(["-i", ov_str])
+
+    cmd: List[str] = [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-i",
+        vid_str,
+        *ov_input_args,
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[outv]",
+    ]
+    if has_audio:
+        cmd.extend(["-map", "0:a:0", "-c:a", "copy"])
+    else:
+        cmd.append("-an")
+
+    cmd.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(eff_fps),
+            render_path,
+        ]
+    )
+
+    try:
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.error("SVG overlay composite failed: %s", getattr(exc, "stderr", str(exc)))
+        if same_path and os.path.exists(render_path):
+            try:
+                os.remove(render_path)
+            except OSError:
+                pass
+        return None
+
+    if same_path:
+        os.replace(render_path, resolved_out)
+
+    if os.path.exists(resolved_out) and os.path.getsize(resolved_out) > 0:
+        logger.info(
+            "SVG overlay composite SUCCESS (@%dfps, fade_in=%.2fs+%.2fs): %s",
+            eff_fps,
+            start_s,
+            in_dur,
+            resolved_out,
+        )
+        return resolved_out
+    return None
+
+
 __all__ = [
     "ATEMPO_STRICT_MAX",
     "ATEMPO_STRICT_MIN",
@@ -1693,6 +1828,7 @@ __all__ = [
     "DEFAULT_FPS",
     "align_translated_audio_segment",
     "burn_subtitles",
+    "composite_svg_overlay_on_video",
     "compute_clamped_atempo",
     "concat_audio_segments",
     "concatenate_scene_videos_tool_fn",

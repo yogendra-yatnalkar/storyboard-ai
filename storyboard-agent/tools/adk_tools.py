@@ -45,16 +45,21 @@ from tools.grid_panel_tool import (
     generate_storyboard_grid as _generate_storyboard_grid_impl,
     slice_grid_into_panels as _slice_grid_into_panels_impl,
 )
+from tools.intro_outro_tool import generate_intro_bumper, generate_outro_bumper
 from tools.local_assets_tool import load_local_asset_fn, scan_local_assets_fn
 from tools.media_tools import (
     burn_subtitles as _burn_subtitles_impl,
+    composite_svg_overlay_on_video as _composite_svg_overlay_impl,
     concatenate_scene_videos_tool_fn,
     merge_audio_video_tool_fn,
 )
 from tools.narration_refiner import generate_filler_narration, refine_narration_tool_fn
 from tools.reference_evaluator import select_scene_references as _select_scene_references_impl
 from tools.segmentation_tool import segment_panel
-from tools.text_overlay_tool import apply_text_overlays
+from tools.text_overlay_tool import (
+    apply_text_overlays,
+    render_callout_overlay_rgba as _render_callout_overlay_rgba_impl,
+)
 from tools.transcribe_tool import transcribe_audio_tool_fn
 from tools.tts_tool import (
     slice_user_audio_segment,
@@ -781,6 +786,138 @@ def apply_vector_text_overlay(
             "language": result.language,
             "callouts_applied": len(result.applied_callouts),
             "whitespace_nudged": result.whitespace_nudged,
+        }
+    )
+
+
+def render_and_composite_svg_overlay(
+    tool_context: Context,
+    video_path: str,
+    callouts_json: str,
+    panel_image_path: str = "",
+    language: str = "",
+    color_bible_json: str = "{}",
+    fade_in_start_sec: float = 0.0,
+    fade_in_dur_sec: float = 0.35,
+    fade_out_dur_sec: float = 0.20,
+    output_path: str = "",
+    scene_number: Optional[int] = None,
+    subscene_number: Optional[int] = None,
+) -> str:
+    """Render 2x-supersampled transparent RGBA <svg> callouts and composite post-video at native 1280x720."""
+    state = _safe_state(tool_context)
+    cfg = _resolve_cfg()
+    agent_name = _resolve_agent_name(tool_context, "SceneProducerAgent")
+    run_ctx = get_current_run_context()
+    eff_lang = _resolve_language(tool_context, language)
+    callouts = _parse_json_list(callouts_json)
+    color_bible = _parse_json_dict(color_bible_json) or state.get("color_bible") or None
+
+    if not callouts:
+        return _json_ok({"status": "SKIPPED", "video_path": video_path, "reason": "No callouts provided."})
+
+    with attribution_scope(
+        scene_id=_scene_tag(scene_number),
+        subscene_id=_subscene_tag(scene_number, subscene_number),
+        agent_name=agent_name,
+    ):
+        layer = _render_callout_overlay_rgba_impl(
+            callouts=callouts,
+            panel_image_path=panel_image_path.strip() or None,
+            width=cfg.execution.output_width,
+            height=cfg.execution.output_height,
+            color_bible=color_bible if isinstance(color_bible, dict) else None,
+            language=eff_lang,
+            safe_top_zone_pct=22.0,
+            supersample=2,
+            run_context=run_ctx,
+        )
+        if layer is None or not os.path.exists(layer.rgba_png_path):
+            return _json_ok({"status": "FAILED", "video_path": video_path, "error": "RGBA overlay render failed."})
+
+        composited = _composite_svg_overlay_impl(
+            video_path=video_path,
+            overlay_rgba_png=layer.rgba_png_path,
+            output_path=output_path.strip() or None,
+            fade_in_start_sec=float(fade_in_start_sec),
+            fade_in_dur_sec=float(fade_in_dur_sec),
+            fade_out_dur_sec=float(fade_out_dur_sec),
+            fps=cfg.execution.fps,
+        )
+
+    if layer.metadata_path:
+        meta_list = list(state.get("overlay_metadata_paths") or [])
+        if layer.metadata_path not in meta_list:
+            meta_list.append(layer.metadata_path)
+        state["overlay_metadata_paths"] = meta_list
+
+    return _json_ok(
+        {
+            "status": "SUCCESS" if composited else "FAILED",
+            "video_path": composited or video_path,
+            "rgba_png_path": layer.rgba_png_path,
+            "metadata_path": layer.metadata_path,
+            "language": eff_lang,
+            "callouts_applied": layer.callout_count,
+        }
+    )
+
+
+def generate_intro_outro_bumpers(
+    tool_context: Context,
+    title: str = "",
+    language: str = "",
+    color_bible_json: str = "{}",
+    intro_duration_sec: Optional[float] = None,
+    outro_duration_sec: Optional[float] = None,
+) -> str:
+    """Generate language-agnostic YouTube Intro (2.5s) and Outro (3.0s) bumpers locally ($0.00)."""
+    state = _safe_state(tool_context)
+    cfg = _resolve_cfg()
+    run_ctx = get_current_run_context()
+    eff_lang = _resolve_language(tool_context, language)
+    color_bible = _parse_json_dict(color_bible_json) or state.get("color_bible") or None
+    intro_cfg = getattr(cfg, "intro_outro", None)
+    eff_intro_sec = (
+        float(intro_duration_sec)
+        if intro_duration_sec is not None
+        else float(getattr(intro_cfg, "intro_duration_sec", 2.5))
+    )
+    eff_outro_sec = (
+        float(outro_duration_sec)
+        if outro_duration_sec is not None
+        else float(getattr(intro_cfg, "outro_duration_sec", 3.0))
+    )
+    intro_path = generate_intro_bumper(
+        title=title.strip() or str(state.get("story_topic") or ""),
+        language=eff_lang,
+        color_bible=color_bible if isinstance(color_bible, dict) else None,
+        duration_sec=eff_intro_sec,
+        fps=cfg.execution.fps,
+        width=cfg.execution.output_width,
+        height=cfg.execution.output_height,
+        show_title=bool(getattr(intro_cfg, "show_title_on_intro", True)),
+        include_chime=bool(getattr(intro_cfg, "include_chime_audio", True)),
+        chime_volume_db=float(getattr(intro_cfg, "chime_volume_db", -18.0)),
+        run_context=run_ctx,
+    )
+    outro_path = generate_outro_bumper(
+        color_bible=color_bible if isinstance(color_bible, dict) else None,
+        duration_sec=eff_outro_sec,
+        fps=cfg.execution.fps,
+        width=cfg.execution.output_width,
+        height=cfg.execution.output_height,
+        include_chime=bool(getattr(intro_cfg, "include_chime_audio", True)),
+        chime_volume_db=float(getattr(intro_cfg, "chime_volume_db", -18.0)),
+        run_context=run_ctx,
+    )
+    return _json_ok(
+        {
+            "status": "SUCCESS" if (intro_path or outro_path) else "FAILED",
+            "intro_video_path": intro_path,
+            "outro_video_path": outro_path,
+            "intro_duration_sec": eff_intro_sec,
+            "outro_duration_sec": eff_outro_sec,
         }
     )
 
@@ -1577,6 +1714,7 @@ def get_shared_adk_tools() -> Dict[str, Any]:
         "slice_grid_panels": slice_grid_panels,
         "evaluate_grid_quality": evaluate_grid_quality,
         "apply_vector_text_overlay": apply_vector_text_overlay,
+        "render_and_composite_svg_overlay": render_and_composite_svg_overlay,
         "segment_panel_sam3": segment_panel_sam3,
         "animate_whiteboard_drawing": animate_whiteboard_drawing,
         "animate_panel_liveliness": animate_panel_liveliness,
@@ -1585,6 +1723,7 @@ def get_shared_adk_tools() -> Dict[str, Any]:
         "slice_user_audio": slice_user_audio,
         "transcribe_audio_track": transcribe_audio_track,
         "generate_and_mix_bgm": generate_and_mix_bgm,
+        "generate_intro_outro_bumpers": generate_intro_outro_bumpers,
         "refine_or_expand_narration": refine_or_expand_narration,
         "merge_av_clip": merge_av_clip,
         "concat_videos": concat_videos,
@@ -1605,6 +1744,7 @@ __all__ = [
     "evaluate_grid_quality",
     "fetch_url_context",
     "generate_and_mix_bgm",
+    "generate_intro_outro_bumpers",
     "generate_motion_video_once",
     "generate_storyboard_grid",
     "get_shared_adk_tools",
@@ -1614,6 +1754,7 @@ __all__ = [
     "merge_av_clip",
     "normalize_scene_plan_for_grid",
     "refine_or_expand_narration",
+    "render_and_composite_svg_overlay",
     "save_manifest_checkpoint",
     "segment_panel_sam3",
     "select_scene_references",

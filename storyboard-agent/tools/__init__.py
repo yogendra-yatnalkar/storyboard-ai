@@ -11,6 +11,7 @@ from .adk_tools import (
     evaluate_grid_quality,
     fetch_url_context,
     generate_and_mix_bgm,
+    generate_intro_outro_bumpers,
     generate_motion_video_once,
     generate_storyboard_grid,
     get_shared_adk_tools,
@@ -20,6 +21,7 @@ from .adk_tools import (
     merge_av_clip,
     normalize_scene_plan_for_grid,
     refine_or_expand_narration,
+    render_and_composite_svg_overlay,
     save_manifest_checkpoint,
     segment_panel_sam3,
     select_scene_references,
@@ -30,6 +32,7 @@ from .adk_tools import (
 )
 from .grid_panel_tool import generate_storyboard_grid_3x2, slice_3x2_grid_into_panels
 from .image_gen_tool import image_gen_tool_fn
+from .intro_outro_tool import generate_intro_bumper, generate_outro_bumper
 from .local_assets_tool import (
     extract_folder_paths_from_text,
     load_local_asset_fn,
@@ -38,6 +41,7 @@ from .local_assets_tool import (
     scan_local_assets_tool,
 )
 from .media_tools import (
+    composite_svg_overlay_on_video,
     concatenate_scene_videos_tool_fn,
     create_whiteboard_animation_tool_fn,
     generate_video_veo_tool_fn,
@@ -49,6 +53,7 @@ from .reference_evaluator import fetch_multi_entity_references, reference_evalua
 from .research_tool import research_tool_fn
 from .segmentation_tool import segmentation_tool_fn
 from .story_planner_tool import story_planner_tool_fn
+from .text_overlay_tool import render_callout_overlay_rgba
 from .tts_tool import generate_tts_audio_tool_fn
 
 __all__ = [
@@ -63,6 +68,7 @@ __all__ = [
     "evaluate_grid_quality",
     "fetch_url_context",
     "generate_and_mix_bgm",
+    "generate_intro_outro_bumpers",
     "generate_motion_video_once",
     "generate_storyboard_grid",
     "get_shared_adk_tools",
@@ -72,6 +78,7 @@ __all__ = [
     "merge_av_clip",
     "normalize_scene_plan_for_grid",
     "refine_or_expand_narration",
+    "render_and_composite_svg_overlay",
     "save_manifest_checkpoint",
     "segment_panel_sam3",
     "select_scene_references",
@@ -80,10 +87,13 @@ __all__ = [
     "synthesize_tts_audio",
     "transcribe_audio_track",
     # Legacy / low-level exports
+    "composite_svg_overlay_on_video",
     "concatenate_scene_videos_tool_fn",
     "create_whiteboard_animation_tool_fn",
     "extract_folder_paths_from_text",
     "fetch_multi_entity_references",
+    "generate_intro_bumper",
+    "generate_outro_bumper",
     "generate_storyboard_grid_3x2",
     "generate_tts_audio_tool_fn",
     "generate_video_veo_tool_fn",
@@ -93,6 +103,7 @@ __all__ = [
     "merge_audio_video_tool_fn",
     "reference_evaluator_tool_fn",
     "refine_narration_tool_fn",
+    "render_callout_overlay_rgba",
     "research_tool_fn",
     "scan_local_assets_fn",
     "scan_local_assets_tool",

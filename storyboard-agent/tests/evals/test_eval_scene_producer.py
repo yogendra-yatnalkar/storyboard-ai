@@ -68,6 +68,8 @@ def test_scene_producer_qa_retry_selective_svg_hand_draw_first_motion_cap_and_cl
             "video_gen.max_calls_per_subscene": 1,
             "tts.single_pass_scene_narration": False,
             "audio.enable_marker_foley": False,
+            "image_gen.svg_overlay_stage": "pre_video",
+            "image_gen.zero_text_in_image_gen": False,
         }
     )
     run_dir = tmp_path / "scene_run"
@@ -491,12 +493,24 @@ def test_real_grid_prompt_preserves_planned_visual_descriptions_and_banners() ->
     )
     legacy_scene = plan.to_legacy_screenplay()[0]
     normalized = normalize_scene_plan_for_grid(legacy_scene)
-    prompt = build_grid_prompt(normalized, layout="3x2", selective_colors=legacy_scene["selective_colors"])
-
+    # Default zero_text_in_image_gen=True: preserves visual descriptions, forbids raster text in Nano Banana!
+    prompt_zero_text = build_grid_prompt(
+        normalized, layout="3x2", selective_colors=legacy_scene["selective_colors"]
+    )
     for idx in range(1, 7):
-        assert f"UNIQUE_VISUAL_DESCRIPTION_{idx}" in prompt
-    assert "MYSORE 1780" in prompt
-    assert "Sequential action progression beat" not in prompt
+        assert f"UNIQUE_VISUAL_DESCRIPTION_{idx}" in prompt_zero_text
+    assert "MYSORE 1780" not in prompt_zero_text
+    assert "ZERO TEXT" in prompt_zero_text.upper()
+    assert "Sequential action progression beat" not in prompt_zero_text
+
+    # Legacy zero_text_in_image_gen=False: includes planned text_banner when explicitly requested
+    prompt_legacy = build_grid_prompt(
+        normalized,
+        layout="3x2",
+        selective_colors=legacy_scene["selective_colors"],
+        zero_text_in_image_gen=False,
+    )
+    assert "MYSORE 1780" in prompt_legacy
 
 
 def test_scene_producer_rv2_all_panels_scope_audio_first_and_motion_handoff(
@@ -818,6 +832,7 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
     - Proactive Vision QA <svg> whitespace callout in Marathi Devanagari stamped BEFORE Omni/draw.
     - Continuous ink_stroke drawing at unified 24 fps + fadewhite (0.45s, 0.35s breath) + marker Foley.
     """
+    from tools.text_overlay_tool import OverlayLayerResult
     from tools.tts_tool import SceneNarrationResult
 
     cfg = load_config()
@@ -829,6 +844,8 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
     assert cfg.execution.scene_transition_sec == 0.45
     assert cfg.execution.subscene_breath_sec == 0.35
     assert cfg.image_gen.proactive_svg_callouts is True
+    assert cfg.image_gen.zero_text_in_image_gen is True
+    assert cfg.image_gen.svg_overlay_stage == "post_video"
 
     run_dir = tmp_path / "rv3_scene"
     run_ctx = create_run_context(
@@ -849,13 +866,17 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
     captured: Dict[str, Any] = {
         "single_pass_calls": 0,
         "per_beat_tts_calls": 0,
+        "pre_video_overlay_calls": 0,
+        "post_video_rgba_calls": [],
+        "post_video_composite_calls": [],
+        "omni_input_panels": [],
         "draw_styles": [],
         "draw_fps": [],
-        "svg_callouts": [],
         "foley_windows": [],
         "foley_db": None,
         "concat_kwargs": {},
         "color_bibles_seen": {},
+        "event_order": [],
     }
 
     monkeypatch.setattr(
@@ -899,18 +920,59 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
             ],
         )
 
-    def _fake_overlay(panel_image_path: str, callouts: Any, **kwargs: Any) -> OverlayResult:
+    def _fail_pre_video_overlay(*_a: Any, **_kw: Any) -> OverlayResult:
+        captured["pre_video_overlay_calls"] += 1
+        raise AssertionError("Pre-video apply_text_overlays must NOT run when svg_overlay_stage='post_video'!")
+
+    def _fake_render_rgba(callouts: Any, *, panel_image_path: str = "", **kwargs: Any) -> OverlayLayerResult:
+        captured["event_order"].append("render_rgba")
         captured["color_bibles_seen"]["svg"] = kwargs.get("color_bible")
-        captured["svg_callouts"].append((panel_image_path, callouts[0].text, callouts[0].color))
-        out_img = _write_png(Path(panel_image_path).with_name("proactive_overlay_p2.png"))
-        return OverlayResult(
-            output_image_path=out_img,
-            svg_path=str(Path(out_img).with_suffix(".svg")),
-            metadata_path=str(Path(out_img).with_suffix(".meta.json")),
-            source_panel_path=panel_image_path,
-            language="marathi",
-            applied_callouts=list(callouts),
+        captured["post_video_rgba_calls"].append(
+            {
+                "panel": panel_image_path,
+                "text": callouts[0].text,
+                "color": callouts[0].color,
+                "supersample": kwargs.get("supersample"),
+                "safe_top_zone_pct": kwargs.get("safe_top_zone_pct"),
+            }
         )
+        rgba_png = _write_png(run_dir / "work" / "overlay_p2_rgba.png")
+        meta_json = run_dir / "work" / "overlay_p2.meta.json"
+        meta_json.write_text("{}", encoding="utf-8")
+        return OverlayLayerResult(
+            rgba_png_path=rgba_png,
+            metadata_path=str(meta_json),
+            svg_path=str(run_dir / "work" / "overlay_p2.svg"),
+            width=1280,
+            height=720,
+            callout_count=len(callouts),
+            callouts=list(callouts),
+            language="marathi",
+            supersample=2,
+        )
+
+    def _fake_composite_svg(
+        video_path: str,
+        overlay_rgba_png: str,
+        *,
+        fade_in_start_sec: float = 0.0,
+        fade_in_dur_sec: float = 0.35,
+        fps: int = 24,
+        **_kw: Any,
+    ) -> str:
+        captured["event_order"].append("composite_svg")
+        captured["post_video_composite_calls"].append(
+            {
+                "video_path": video_path,
+                "overlay_rgba_png": overlay_rgba_png,
+                "fade_in_start_sec": fade_in_start_sec,
+                "fade_in_dur_sec": fade_in_dur_sec,
+                "fps": fps,
+            }
+        )
+        out = Path(video_path).with_name("comp_" + Path(video_path).name)
+        out.write_bytes(b"composited_720p")
+        return str(out)
 
     def _fake_single_pass_tts(beats: Any, **kwargs: Any) -> SceneNarrationResult:
         captured["single_pass_calls"] += 1
@@ -937,7 +999,9 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
         captured["per_beat_tts_calls"] += 1
         raise AssertionError("Per-beat TTS must NOT be called when single-pass scene TTS succeeds!")
 
-    def _fake_motion(*_a: Any, subscene_id: str = "", **_kw: Any) -> VideoGenResult:
+    def _fake_motion(*_a: Any, panel_image_path: str = "", subscene_id: str = "", **_kw: Any) -> VideoGenResult:
+        captured["event_order"].append(f"omni_{subscene_id}")
+        captured["omni_input_panels"].append(panel_image_path)
         run_ctx.record_video_call_success(subscene_id)
         vid = run_dir / "work" / f"omni_{subscene_id}.mp4"
         vid.write_bytes(b"omni")
@@ -1008,7 +1072,9 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
     monkeypatch.setattr("agents.scene_producer._gen_grid_impl", _fake_grid)
     monkeypatch.setattr("agents.scene_producer._slice_grid_impl", _fake_slice)
     monkeypatch.setattr("agents.scene_producer._eval_grid_impl", _fake_eval)
-    monkeypatch.setattr("agents.scene_producer.apply_text_overlays", _fake_overlay)
+    monkeypatch.setattr("agents.scene_producer.apply_text_overlays", _fail_pre_video_overlay)
+    monkeypatch.setattr("agents.scene_producer.render_callout_overlay_rgba", _fake_render_rgba)
+    monkeypatch.setattr("agents.scene_producer.composite_svg_overlay_on_video", _fake_composite_svg)
     monkeypatch.setattr("agents.scene_producer.synthesize_scene_narration_and_align", _fake_single_pass_tts)
     monkeypatch.setattr("agents.scene_producer._synth_tts_impl", _fail_per_beat_tts)
     monkeypatch.setattr("agents.scene_producer.generate_subscene_motion_video", _fake_motion)
@@ -1053,11 +1119,27 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
     assert captured["color_bibles_seen"]["qa"] == color_bible
     assert captured["color_bibles_seen"]["svg"] == color_bible
     assert captured["color_bibles_seen"]["sync"] == color_bible
-    # Proactive SVG callout stamped ONLY on panel 2 in Marathi Devanagari with Saffron Gold!
-    assert len(captured["svg_callouts"]) == 1
-    assert captured["svg_callouts"][0][1] == "संत तुकाराम"
-    assert captured["svg_callouts"][0][2] == "#E68A00"
+    # Priority-1 Post-Video Native 720p SVG Compositing:
+    # ZERO pre-video overlays; Omni got clean raw text-free panels; panel 2 composited AFTER Omni & draw!
+    assert captured["pre_video_overlay_calls"] == 0
+    assert all("rv3_p" in Path(p).name for p in captured["omni_input_panels"])
+    assert len(captured["post_video_rgba_calls"]) == 1
+    assert captured["post_video_rgba_calls"][0]["text"] == "संत तुकाराम"
+    assert captured["post_video_rgba_calls"][0]["color"] == "#E68A00"
+    assert captured["post_video_rgba_calls"][0]["supersample"] == 2
+    assert captured["post_video_rgba_calls"][0]["safe_top_zone_pct"] == 22.0
+    assert len(captured["post_video_composite_calls"]) == 1
+    assert captured["post_video_composite_calls"][0]["fade_in_start_sec"] == 5.65
+    assert captured["post_video_composite_calls"][0]["fade_in_dur_sec"] == 0.35
+    assert captured["post_video_composite_calls"][0]["fps"] == 24
+    # Strictly ordered AFTER omni_part_1_sub_2!
+    assert (
+        captured["event_order"].index("omni_part_1_sub_2")
+        < captured["event_order"].index("render_rgba")
+        < captured["event_order"].index("composite_svg")
+    )
     assert res.subscenes[1].svg_overlay_applied is True
+    assert res.subscenes[1].svg_overlay_stage == "post_video"
     # Marker foley applied with 4 additive draw windows accounting for +0.35s calm breath pauses!
     assert res.marker_foley_applied is True
     assert len(captured["foley_windows"]) == 4

@@ -37,6 +37,8 @@ image_gen:
   grid_cols: 2
   panels_per_scene: 4
   proactive_svg_callouts: true
+  zero_text_in_image_gen: true      # Strict zero raster text in Nano Banana; keep pure visual art
+  svg_overlay_stage: post_video     # Supported: "post_video" (razor-sharp native 720p after Omni) or "pre_video"
   style_preset: whiteboard_selective_color
   whiteboard_outline_style: >-
     Clean minimalist whiteboard marker drawing on pure white background,
@@ -85,6 +87,14 @@ draw:
 subtitles:
   word_pop_enabled: true    # 3-5 whole-word ASS highlight chunks (HarfBuzz complex shaping safe)
   words_per_chunk: 4
+
+intro_outro:
+  enabled: true
+  intro_duration_sec: 2.5
+  outro_duration_sec: 3.0
+  show_title_on_intro: true
+  include_chime_audio: true
+  chime_volume_db: -18.0
 
 reference_search:
   max_references: 3         # Capped at 2-3 visual references per scene

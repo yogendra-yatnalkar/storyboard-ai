@@ -15,11 +15,13 @@ from core.pricing_registry import PricingRegistry
 from core.run_context import create_run_context, run_context_scope
 from tools import text_overlay_tool
 from tools.text_overlay_tool import (
+    OverlayLayerResult,
     TextCallout,
     apply_text_overlays,
     build_callout_svg,
     find_whitespace_box,
     load_overlay_metadata,
+    render_callout_overlay_rgba,
     rerender_overlays_for_translation,
     resolve_font_stack,
     text_overlay_tool_fn,
@@ -280,3 +282,91 @@ class TestPureVectorSvgTextOverlay:
         dark_px = int(np.sum((top_band[:, :, 0] < 85) & (top_band[:, :, 1] < 85)))
         assert saffron_px > 180
         assert dark_px > 400
+
+    def test_render_callout_overlay_rgba_2x_supersampled_transparent_top_safe_zone(
+        self, tmp_path: Path
+    ) -> None:
+        # Empty callouts returns None cleanly
+        assert render_callout_overlay_rgba([]) is None
+
+        panel = _make_panel_with_center_ink(tmp_path / "clean_artwork.png")
+        panel_bytes_before = panel.read_bytes()
+        bible = {
+            "primary_hex": "#E68A00",
+            "primary_name": "Saffron Gold",
+            "secondary_hex": "#C62828",
+            "secondary_name": "Vermilion Crimson",
+        }
+        callout = {
+            "text": "सती अनसूया • तपोवन",
+            "subtitle": "अत्रि आश्रम",
+            "x_pct": 5.0,
+            "y_pct": 88.0,  # Attempted bottom placement MUST be constrained into top 22% safe zone!
+            "max_width_pct": 44.0,
+            "style": "card",
+        }
+        out_rgba = tmp_path / "post_omni_overlay.png"
+        layer = render_callout_overlay_rgba(
+            callouts=[callout],
+            panel_image_path=str(panel),
+            width=1280,
+            height=720,
+            output_png_path=str(out_rgba),
+            color_bible=bible,
+            language="marathi",
+            safe_top_zone_pct=22.0,
+            supersample=2,
+        )
+        assert isinstance(layer, OverlayLayerResult)
+        assert layer.callout_count == 1
+        assert layer.width == 1280 and layer.height == 720
+        assert layer.supersample == 2
+        assert Path(layer.rgba_png_path).is_file()
+        assert Path(layer.metadata_path).is_file()
+        assert layer.callouts[0].color == "#E68A00"
+        assert layer.callouts[0].y_pct is not None and layer.callouts[0].y_pct <= 18.0
+
+        # Panel artwork MUST remain 100% untouched (never baked onto pre-Omni pixels!)
+        assert panel.read_bytes() == panel_bytes_before
+
+        # Inspect transparent RGBA pixels: pure alpha=0 outside top zone, crisp opaque Devanagari + gold inside!
+        with Image.open(layer.rgba_png_path) as rgba_img:
+            assert rgba_img.mode == "RGBA"
+            assert rgba_img.size == (1280, 720)
+            arr = np.asarray(rgba_img)
+
+        # Bottom 70% (y >= 220) including bottom subtitle zone (y > 590) MUST be 100% transparent alpha == 0
+        assert int(np.max(arr[220:, :, 3])) == 0
+        # Top safe zone MUST contain opaque card, Saffron Gold accent bar, and dark Devanagari glyphs
+        top_zone = arr[:200, :, :]
+        opaque_mask = top_zone[:, :, 3] > 200
+        assert int(np.sum(opaque_mask)) > 15_000
+        saffron_px = int(
+            np.sum(
+                opaque_mask
+                & (top_zone[:, :, 0] > 190)
+                & (top_zone[:, :, 1] > 100)
+                & (top_zone[:, :, 2] < 45)
+            )
+        )
+        dark_glyph_px = int(
+            np.sum(opaque_mask & (top_zone[:, :, 0] < 85) & (top_zone[:, :, 1] < 85))
+        )
+        assert saffron_px > 180
+        assert dark_glyph_px > 400
+
+        # Also verify English pure-SVG 2x supersampling without panel_image_path
+        en_layer = render_callout_overlay_rgba(
+            callouts=[TextCallout(text="DATTA AVATAR • 1290 CE", style="banner")],
+            panel_image_path=None,
+            output_png_path=str(tmp_path / "en_overlay_rgba.png"),
+            color_bible=bible,
+            language="english",
+            supersample=2,
+        )
+        assert en_layer is not None
+        with Image.open(en_layer.rgba_png_path) as en_img:
+            assert en_img.mode == "RGBA" and en_img.size == (1280, 720)
+            en_arr = np.asarray(en_img)
+        assert int(np.max(en_arr[240:, :, 3])) == 0
+        assert int(np.sum((en_arr[:180, :, 3] > 200) & (en_arr[:180, :, 0] < 80))) > 400

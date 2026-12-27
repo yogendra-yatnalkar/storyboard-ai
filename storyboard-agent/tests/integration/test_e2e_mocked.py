@@ -45,6 +45,7 @@ from core.manifest import (
     TranscriptWord,
     load_cost_report,
     load_manifest,
+    load_transcript,
     save_transcript,
 )
 from core.run_context import create_run_context, run_context_scope
@@ -234,6 +235,7 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     bgm_ducks: List[float] = []
     burn_word_pop_args: List[Dict[str, Any]] = []
     concat_calls_seen: List[Dict[str, Any]] = []
+    intro_outro_calls: List[str] = []
     draw_styles_seen: List[str] = []
     draw_fps_seen: List[int] = []
     motion_calls = {"count": 0}
@@ -506,6 +508,15 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
             "segment_count": 2,
         }
 
+    def _fake_intro_bumper(*_a: Any, output_path: Any = None, **_kw: Any) -> str:
+        intro_outro_calls.append("intro")
+        assert transcribe_calls["count"] == 1  # Story body transcribed BEFORE intro bumper!
+        return _write_bytes(Path(output_path or (run_ctx.work_dir / "intro.mp4")), b"intro_bumper")
+
+    def _fake_outro_bumper(*_a: Any, output_path: Any = None, **_kw: Any) -> str:
+        intro_outro_calls.append("outro")
+        return _write_bytes(Path(output_path or (run_ctx.work_dir / "outro.mp4")), b"outro_bumper")
+
     def _fake_burn(
         video_path: Any,
         srt_path: Any,
@@ -518,10 +529,22 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     ) -> str:
         del video_path
         assert Path(srt_path).is_file()
+        first_word_s = (
+            transcript_doc.words[0].start_sec
+            if (transcript_doc and transcript_doc.words)
+            else None
+        )
+        first_seg_s = (
+            transcript_doc.segments[0].start_sec
+            if (transcript_doc and transcript_doc.segments)
+            else None
+        )
         burn_word_pop_args.append(
             {
                 "language": language,
                 "has_transcript_doc": transcript_doc is not None,
+                "first_word_start": first_word_s,
+                "first_seg_start": first_seg_s,
                 "accent_hex": accent_hex,
                 "word_pop": word_pop,
             }
@@ -553,12 +576,18 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     monkeypatch.setattr("agents.director_agent.concatenate_scene_videos_tool_fn", _fake_concat)
     monkeypatch.setattr("agents.director_agent.generate_bgm_track", _fake_bgm_gen)
     monkeypatch.setattr("agents.director_agent.mix_bgm_with_narration", _fake_bgm_mix)
+    monkeypatch.setattr("agents.director_agent.generate_intro_bumper", _fake_intro_bumper)
+    monkeypatch.setattr("agents.director_agent.generate_outro_bumper", _fake_outro_bumper)
     monkeypatch.setattr("agents.director_agent.extract_video_audio_track", _fake_extract_audio)
     monkeypatch.setattr("agents.director_agent.transcribe_audio_tool_fn", _fake_transcribe_tool_fn)
     monkeypatch.setattr("agents.director_agent.burn_subtitles", _fake_burn)
     monkeypatch.setattr(
         "tools.utils.get_video_duration",
-        lambda path: 52.0 if "master" in str(path) else 10.5,
+        lambda path: (
+            2.5
+            if "intro" in str(path)
+            else (3.0 if "outro" in str(path) else (57.5 if "master" in str(path) else 10.5))
+        ),
     )
     monkeypatch.setattr("tools.utils.get_audio_duration", lambda _p: 13.5)
 
@@ -686,15 +715,27 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
         c["transition"] == "fadewhite" and c["transition_sec"] == 0.45 and c["breath_sec"] == 0.35
         for c in part_concats
     )
-    assert len(master_concats) == 1
+    assert len(master_concats) == 2  # Body assembly (fadewhite 0.65s) + bumper wrap (transition='none', 0.0)
     assert master_concats[0]["transition"] == "fadewhite"
     assert master_concats[0]["transition_sec"] == 0.45
     assert master_concats[0]["breath_sec"] == 0.65
+    assert master_concats[1]["transition"] == "none"
+    assert master_concats[1]["breath_sec"] == 0.0
+    assert intro_outro_calls == ["intro", "outro"]
     assert len(live_concats) == 8
     assert all(c["transition"] == "none" and c["breath_sec"] == 0.0 for c in live_concats)
+    # Verify +2.5s intro timestamp shift persisted to transcript.json & passed to burn_subtitles!
     assert burn_word_pop_args[0]["has_transcript_doc"] is True
+    assert burn_word_pop_args[0]["first_word_start"] == 3.0  # 0.5 + 2.5
+    assert burn_word_pop_args[0]["first_seg_start"] == 2.5  # 0.0 + 2.5
     assert burn_word_pop_args[0]["word_pop"] is True
     assert str(burn_word_pop_args[0]["accent_hex"]).startswith("#")
+    shifted_tx = load_transcript(run_dir / "transcript.json")
+    assert shifted_tx.segments[0].start_sec == 2.5
+    assert shifted_tx.words[0].start_sec == 3.0
+    created_manifest = load_manifest(run_dir / "manifest.json")
+    assert created_manifest.config_snapshot.get("intro_duration_sec") == 2.5
+    assert created_manifest.config_snapshot.get("outro_duration_sec") == 3.0
     assert motion_calls["count"] == 8  # RV2 all_panels: 1x Omni motion on all 2x4 sub-scenes
     assert frame0_extracts["count"] == 8  # RV2.5 pixel-exact Frame #0 extracted for all 8 sub-scenes
     assert draw_end_durations == [0.0] * 8  # RV2.5 zero static tail frames into Omni Frame #0
@@ -970,7 +1011,8 @@ def test_cli_resume_hydrates_unstarted_scenes_and_runs_master_assembly(
         output_dir: Any = None,
         **_kw: Any,
     ) -> str:
-        assert len(scene_video_paths) == 2
+        # 2 clips for story body (part_1 + part_2), 3 clips for intro + master_clean + outro wrap!
+        assert len(scene_video_paths) in (2, 3)
         return _write_bytes(Path(output_dir or run_dir) / output_filename, b"resumed_master_clean")
 
     def _fake_extract_audio(_vid: str, wdir: str) -> str:
@@ -1005,6 +1047,14 @@ def test_cli_resume_hydrates_unstarted_scenes_and_runs_master_assembly(
     monkeypatch.setattr("agents.executive_producer.produce_scene", _fake_produce_scene)
     monkeypatch.setattr("agents.director_agent.concatenate_scene_videos_tool_fn", _fake_concat)
     monkeypatch.setattr("agents.director_agent.generate_bgm_track", lambda **_kw: None)
+    monkeypatch.setattr(
+        "agents.director_agent.generate_intro_bumper",
+        lambda *_a, output_path=None, **_kw: _write_bytes(Path(output_path), b"resume_intro"),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.generate_outro_bumper",
+        lambda *_a, output_path=None, **_kw: _write_bytes(Path(output_path), b"resume_outro"),
+    )
     monkeypatch.setattr("agents.director_agent.extract_video_audio_track", _fake_extract_audio)
     monkeypatch.setattr("agents.director_agent.transcribe_audio_tool_fn", _fake_transcribe)
     monkeypatch.setattr("agents.director_agent.burn_subtitles", _fake_burn)

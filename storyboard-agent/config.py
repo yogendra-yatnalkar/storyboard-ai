@@ -67,6 +67,8 @@ LIVELINESS_FPS: int = storyboard_config.liveliness.fps
 GRID_LAYOUT: str = storyboard_config.image_gen.grid_layout
 PANELS_PER_SCENE: int = storyboard_config.image_gen.panels_per_scene
 PROACTIVE_SVG_CALLOUTS: bool = storyboard_config.image_gen.proactive_svg_callouts
+ZERO_TEXT_IN_IMAGE_GEN: bool = storyboard_config.image_gen.zero_text_in_image_gen
+SVG_OVERLAY_STAGE: str = storyboard_config.image_gen.svg_overlay_stage
 
 # RV3 Audio, BGM, Draw, Subtitles & Transition Defaults
 ENABLE_BGM: bool = storyboard_config.bgm.enabled
@@ -82,6 +84,12 @@ SUBSCENE_BREATH_SEC: float = storyboard_config.execution.subscene_breath_sec
 SCENE_BREATH_SEC: float = storyboard_config.execution.scene_breath_sec
 WORD_POP_SUBTITLES: bool = storyboard_config.subtitles.word_pop_enabled
 SUBTITLES_WORDS_PER_CHUNK: int = storyboard_config.subtitles.words_per_chunk
+ENABLE_INTRO_OUTRO: bool = storyboard_config.intro_outro.enabled
+INTRO_DURATION_SEC: float = storyboard_config.intro_outro.intro_duration_sec
+OUTRO_DURATION_SEC: float = storyboard_config.intro_outro.outro_duration_sec
+SHOW_TITLE_ON_INTRO: bool = storyboard_config.intro_outro.show_title_on_intro
+INCLUDE_CHIME_AUDIO: bool = storyboard_config.intro_outro.include_chime_audio
+CHIME_VOLUME_DB: float = storyboard_config.intro_outro.chime_volume_db
 
 # SAM 3 Segmentation
 SAM_API_URL: str = storyboard_config.sam.api_url
@@ -132,6 +140,7 @@ if not GEMINI_API_KEY:
 __all__ = [
     "BGM_DUCK_VOLUME_DB",
     "BGM_MODEL",
+    "CHIME_VOLUME_DB",
     "DEEP_RESEARCH_MODEL",
     "DEFAULT_ENABLE_SAM",
     "DEFAULT_ENABLE_VEO",
@@ -147,6 +156,7 @@ __all__ = [
     "DRAW_STYLE",
     "ENABLE_AUDIO_MASTERING",
     "ENABLE_BGM",
+    "ENABLE_INTRO_OUTRO",
     "ENABLE_LIVELINESS",
     "ENABLE_MARKER_FOLEY",
     "ENABLE_SAM",
@@ -154,6 +164,8 @@ __all__ = [
     "GEMINI_API_KEY",
     "GRID_LAYOUT",
     "IMAGE_GEN_MODEL",
+    "INCLUDE_CHIME_AUDIO",
+    "INTRO_DURATION_SEC",
     "LIVELINESS_BACKEND",
     "LIVELINESS_FPS",
     "LIVELINESS_MAX_STATIC_HOLD_SEC",
@@ -165,6 +177,7 @@ __all__ = [
     "MODEL_NAME",
     "OUTPUT_HEIGHT",
     "OUTPUT_WIDTH",
+    "OUTRO_DURATION_SEC",
     "PANELS_PER_SCENE",
     "PARALLEL_BATCH_SIZE",
     "PROACTIVE_SVG_CALLOUTS",
@@ -172,9 +185,11 @@ __all__ = [
     "SCENE_BREATH_SEC",
     "SCENE_TRANSITION",
     "SCENE_TRANSITION_SEC",
+    "SHOW_TITLE_ON_INTRO",
     "SINGLE_PASS_SCENE_NARRATION",
     "SUBSCENE_BREATH_SEC",
     "SUBTITLES_WORDS_PER_CHUNK",
+    "SVG_OVERLAY_STAGE",
     "THINKING_LEVEL",
     "TRANSCRIBE_MODEL",
     "TTS_MODEL",
@@ -187,6 +202,7 @@ __all__ = [
     "VIDEO_PROVIDER",
     "WHITEBOARD_OUTLINE_STYLE",
     "WORD_POP_SUBTITLES",
+    "ZERO_TEXT_IN_IMAGE_GEN",
     "StoryboardConfig",
     "default_model_registry",
     "get_config",

@@ -683,3 +683,5 @@ def test_story_architect_rv3_color_bible_and_marathi_english_language_split(tmp_
     assert "#E68A00" in prompt_str
     assert "CRITICAL LANGUAGE SPLIT RULE (marathi)" in prompt_str
     assert "Devanagari" in prompt_str
+    assert "ZERO TEXT IN ARTWORK" in prompt_str
+    assert "post-video" in prompt_str

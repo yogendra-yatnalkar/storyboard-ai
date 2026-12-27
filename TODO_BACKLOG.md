@@ -44,3 +44,23 @@ Items intentionally scoped out of RV1 to protect quality, velocity, and frozen d
   2. Maintain `assets/bgm_library/library.json` (`version`, `tracks[]` with `id`, `filename`, `title`, `mood_prompt`, `tags[]`, `instruments[]`, `culture`, `tempo`, `duration_sec`, `model_id`, `created_at`).
   3. Add `load_bgm_library`, `save_track_to_bgm_library`, `choose_matching_library_track` (`gemini-4-helium` semantic match with deterministic offline tag-scoring fallback), and `select_or_generate_bgm` returning `BgmSelectionResult(audio_path, source, track_id, reasoning, duration_sec)`.
   4. Wire `select_or_generate_bgm` into `tools/adk_tools.py:generate_and_mix_bgm` and `agents/director_agent.py:assemble_master_movie`, recording `bgm_source` (`library_reused` vs `lyria_generated`) and `bgm_track_id` in `manifest.json`.
+
+
+---
+
+## BACKLOG-06 [HIGH PRIORITY]: Antigravity (AGY)-Native Harness Mode (`feature/agy-native-director`)
+- **Area**: `storyboard-agent/tool_cli.py` [NEW], `.agents/skills/storyboard-agy-director/SKILL.md` [NEW], shared `storyboard-agent/tools/`
+- **Origin**: Moved from `IMPORTANT_TODOS.md` Priority 2 so all deferred high-priority architecture tracks live in one backlog.
+- **Motivation**: In standalone ADK mode, LLMs (`gemini-4-neon`, `gemini-4-helium`, Vision QA, Contact-Sheet Ref Selection, SAM 3 group prompting, Liveliness Canvas 2D codegen) account for ~45% of per-video AI Studio spend (`~$2.98+` per 5-min video). Running the Director & Vision/Codegen stages natively inside the Antigravity (AGY) harness cuts out-of-pocket AI Studio costs by **53%–97%** while reusing **one single shared `storyboard-agent/tools/` codebase** (zero duplication).
+- **Capability Matrix (Native AGY vs. AI Studio API)**:
+  - **Native inside AGY**: Director / Story Architect (`Neon XHigh`), Web Research (`search_web`), Vision Grid QA / Ref Selection / SAM 3 Group Prompting / Narration Polish / Translation / `LivelinessAgent` Canvas 2D Codegen (`read_file` + AGY Neon/subagents), Storyboard Grid ImageGen (`image-generator` subagent — verify ref & aspect conditioning in Phase-0 check), local FFmpeg/Playwright/SVG & Cloud Run SAM 3 GPU.
+  - **Thin AI Studio API calls (via local CLI)**: `gemini-omni-1.2-flash` motion (`$2.98` for 24x `360p`, or `$0.99` for 8 hero clips), `gemini-3.8-flash-tts` (`$0.07`/5m), `gemini-transcribe-1` (`$0.035`/5m), `lyria-3.5` (`$0.08` once -> `$0.00` reuse via `BACKLOG-05`).
+- **Projected Out-of-Pocket AI Studio Cost (5-Minute Video)**:
+  - Full Omni (`24/24` `360p->720p`): `~$3.14 USD` (`~$0.62/min`, **53% cheaper**)
+  - Hybrid Selective Omni (`8` hero Omni + `16` AGY-Neon Canvas 2D): `~$1.15 USD` (`~$0.23/min`, **83% cheaper**)
+  - Pure Whiteboard + AGY-Neon Canvas 2D (no Omni): `~$0.16 USD` (`$0.03/min`, **97% cheaper**)
+- **Proposed Shared-Core Implementation**:
+  1. Branch `feature/agy-native-director` off `feature/storyboard-agent`.
+  2. Add thin JSON-in/JSON-out `storyboard-agent/tool_cli.py` exposing atomic subcommands (`ref-contact-sheet`, `ref-download`, `slice-grid`, `render-svg-callout`, `sam3-predict`, `omni-motion`, `extract-frame0`, `draw-ink`, `render-canvas`, `tts-scene`, `transcribe`, `overlay-svg-video`, `bgm-select-or-gen`, `assemble-fadewhite`, `burn-wordpop`).
+  3. Add `.agents/skills/storyboard-agy-director/SKILL.md` encoding the end-to-end AGY-native Director workflow.
+  4. Phase-0 mini-verification of AGY `image-generator` subagent reference-image & 16:9 2K grid fidelity (falling back cleanly to `tool_cli.py gen-grid` at `$0.05/grid` if reference conditioning is constrained).

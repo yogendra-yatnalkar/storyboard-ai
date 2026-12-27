@@ -54,17 +54,20 @@ from core.ingestion import (
 )
 from core.manifest import (
     RunManifest,
+    TranscriptDocument,
     cleanup_work_dir,
     load_manifest,
     load_transcript,
     save_manifest,
+    save_transcript,
 )
 from core.run_context import RunContext, get_current_config, get_current_run_context
 from tools import utils
 from tools.adk_tools import google_search_grounding
 from tools.bgm_tool import generate_bgm_track, mix_bgm_with_narration
+from tools.intro_outro_tool import generate_intro_bumper, generate_outro_bumper
 from tools.media_tools import burn_subtitles, concatenate_scene_videos_tool_fn
-from tools.transcribe_tool import transcribe_audio_tool_fn
+from tools.transcribe_tool import transcribe_audio_tool_fn, write_srt_from_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -511,12 +514,34 @@ production_director_node = executive_producer_node
 director_parts_loop_node = executive_producer_node
 
 
+def shift_transcript_timestamps(
+    transcript_doc: TranscriptDocument,
+    offset_sec: float,
+    extra_tail_sec: float = 0.0,
+) -> TranscriptDocument:
+    """Return a copy of ``transcript_doc`` with all word & segment timestamps shifted by ``+offset_sec``."""
+    shift = max(0.0, float(offset_sec))
+    tail = max(0.0, float(extra_tail_sec))
+    shifted = transcript_doc.model_copy(deep=True)
+    if shift > 0.0:
+        for word in shifted.words:
+            word.start_sec = round(float(word.start_sec) + shift, 4)
+            word.end_sec = round(float(word.end_sec) + shift, 4)
+        for seg in shifted.segments:
+            seg.start_sec = round(float(seg.start_sec) + shift, 4)
+            seg.end_sec = round(float(seg.end_sec) + shift, 4)
+    if shift > 0.0 or tail > 0.0:
+        shifted.duration_seconds = round(float(shifted.duration_seconds) + shift + tail, 4)
+    return shifted
+
+
 def assemble_master_movie(
     out_dir: Path | str,
     completed_part_videos: List[str],
     *,
     target_language: str = "english",
     topic: str = "Storyboard AI",
+    title: Optional[str] = None,
     run_id: str = "run",
     fallback_audio_path: Optional[str] = None,
     color_bible: Optional[Dict[str, str]] = None,
@@ -537,21 +562,31 @@ def assemble_master_movie(
     if not parts:
         return {"status": "FAILED", "error": "No completed scene videos found for assembly."}
 
-    # Resolve Color Bible & story-tailored BGM mood prompt (falling back cleanly from manifest or topic)
+    # Resolve Color Bible, story-tailored BGM mood prompt & display title (falling back cleanly from manifest)
     eff_color_bible = color_bible or (state.get("color_bible") if isinstance(state, dict) else None)
     eff_bgm_prompt = bgm_mood_prompt or (state.get("bgm_mood_prompt") if isinstance(state, dict) else None)
+    plan_title = (
+        (state.get("production_plan") or {}).get("title")
+        if isinstance(state, dict) and isinstance(state.get("production_plan"), dict)
+        else None
+    )
+    eff_title = str(title or plan_title or "").strip()
     manifest_path = eff_out / "manifest.json"
-    if (not eff_color_bible or not eff_bgm_prompt) and manifest_path.is_file():
+    if (not eff_color_bible or not eff_bgm_prompt or not eff_title) and manifest_path.is_file():
         try:
             snap_manifest = load_manifest(manifest_path)
             eff_color_bible = eff_color_bible or snap_manifest.config_snapshot.get("color_bible")
             eff_bgm_prompt = eff_bgm_prompt or snap_manifest.config_snapshot.get("bgm_mood_prompt")
+            if not eff_title and snap_manifest.title:
+                eff_title = snap_manifest.title
         except Exception:  # pylint: disable=broad-exception-caught
             pass
+    eff_title = eff_title or topic
     if not isinstance(eff_color_bible, dict):
         eff_color_bible = default_color_bible_for_story(topic, target_lang).model_dump(mode="json")
     eff_bgm_prompt = str(eff_bgm_prompt or default_bgm_mood_prompt(topic, target_lang)).strip()
     accent_hex = str(eff_color_bible.get("primary_hex") or "#E68A00")
+    run_ctx = get_current_run_context()
 
     with attribution_scope(agent_name="DirectorWorkflow"):
         # Step 1: Assemble master_clean.mp4 (unsubtitled clean master at unified 24fps + calm fadewhite pause)
@@ -598,8 +633,7 @@ def assemble_master_movie(
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 logger.warning("Lyria BGM generation/mix skipped cleanly (%s).", exc)
 
-        # Step 3: Single-pass gemini-transcribe-1 on master_clean.mp4's exact audio timeline!
-        # Always extract audio from master_clean.mp4 first so SRT timestamps align 1:1 with the final video.
+        # Step 3: Single-pass gemini-transcribe-1 on story body FIRST (so transcribe never sees bumper chimes!)
         audio_for_transcribe = extract_video_audio_track(master_clean, str(work_dir))
         if (
             (not audio_for_transcribe or not os.path.isfile(str(audio_for_transcribe)))
@@ -611,7 +645,6 @@ def assemble_master_movie(
         transcript_path = str(eff_out / "transcript.json")
         srt_path = str(eff_out / f"subtitles_{target_lang}.srt")
         if audio_for_transcribe and os.path.isfile(str(audio_for_transcribe)):
-            run_ctx = get_current_run_context()
             tr_res = transcribe_audio_tool_fn(
                 audio_path=str(audio_for_transcribe),
                 language=target_lang,
@@ -624,15 +657,99 @@ def assemble_master_movie(
             transcript_path = tr_res.get("transcript_path") or transcript_path
             srt_path = tr_res.get("srt_path") or srt_path
 
-        # Step 4: Burn UTF-8 dynamic word-pop ASS subtitles (HarfBuzz shaping=complex + Color Bible accent!)
-        master_subtitled = str(eff_out / f"master_subtitled_{target_lang}.mp4")
-        transcript_doc = None
+        transcript_doc: Optional[TranscriptDocument] = None
         if os.path.isfile(transcript_path):
             try:
                 transcript_doc = load_transcript(transcript_path)
             except Exception:  # pylint: disable=broad-exception-caught
                 transcript_doc = None
 
+        # Step 3.5: Language-Agnostic YouTube Intro (2.5s) & Outro (3.0s) Bumpers ($0.00 local render)
+        intro_dur_actual = 0.0
+        outro_dur_actual = 0.0
+        intro_cfg = getattr(cfg, "intro_outro", None)
+        if intro_cfg is not None and bool(getattr(intro_cfg, "enabled", True)):
+            intro_clip: Optional[str] = None
+            outro_clip: Optional[str] = None
+            try:
+                intro_clip = generate_intro_bumper(
+                    title=eff_title,
+                    language=target_lang,
+                    color_bible=eff_color_bible,
+                    duration_sec=float(intro_cfg.intro_duration_sec),
+                    fps=cfg.execution.fps,
+                    width=cfg.execution.output_width,
+                    height=cfg.execution.output_height,
+                    show_title=bool(intro_cfg.show_title_on_intro),
+                    include_chime=bool(intro_cfg.include_chime_audio),
+                    chime_volume_db=float(intro_cfg.chime_volume_db),
+                    output_path=str(work_dir / "youtube_intro_bumper.mp4"),
+                    run_context=run_ctx,
+                )
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logger.warning("Intro bumper generation skipped cleanly (%s).", exc)
+
+            try:
+                outro_clip = generate_outro_bumper(
+                    color_bible=eff_color_bible,
+                    duration_sec=float(intro_cfg.outro_duration_sec),
+                    fps=cfg.execution.fps,
+                    width=cfg.execution.output_width,
+                    height=cfg.execution.output_height,
+                    include_chime=bool(intro_cfg.include_chime_audio),
+                    chime_volume_db=float(intro_cfg.chime_volume_db),
+                    output_path=str(work_dir / "youtube_outro_bumper.mp4"),
+                    run_context=run_ctx,
+                )
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logger.warning("Outro bumper generation skipped cleanly (%s).", exc)
+
+            wrapped_clips: List[str] = []
+            if intro_clip and os.path.isfile(intro_clip):
+                measured_in = float(utils.get_video_duration(intro_clip))
+                intro_dur_actual = (
+                    round(measured_in, 4)
+                    if measured_in > 0.0
+                    else round(float(intro_cfg.intro_duration_sec), 4)
+                )
+                wrapped_clips.append(intro_clip)
+            wrapped_clips.append(master_clean)
+            if outro_clip and os.path.isfile(outro_clip):
+                measured_out = float(utils.get_video_duration(outro_clip))
+                outro_dur_actual = (
+                    round(measured_out, 4)
+                    if measured_out > 0.0
+                    else round(float(intro_cfg.outro_duration_sec), 4)
+                )
+                wrapped_clips.append(outro_clip)
+
+            if len(wrapped_clips) > 1:
+                wrapped_master = concatenate_scene_videos_tool_fn(
+                    scene_video_paths=wrapped_clips,
+                    output_filename="master_clean.mp4",
+                    output_dir=eff_out,
+                    width=cfg.execution.output_width,
+                    height=cfg.execution.output_height,
+                    fps=cfg.execution.fps,
+                    transition="none",
+                    breath_sec=0.0,
+                )
+                if wrapped_master and os.path.isfile(wrapped_master):
+                    master_clean = wrapped_master
+                    if intro_dur_actual > 0.0 and transcript_doc is not None:
+                        transcript_doc = shift_transcript_timestamps(
+                            transcript_doc,
+                            offset_sec=intro_dur_actual,
+                            extra_tail_sec=outro_dur_actual,
+                        )
+                        save_transcript(transcript_doc, transcript_path)
+                        write_srt_from_transcript(transcript_doc, srt_path)
+                else:
+                    intro_dur_actual = 0.0
+                    outro_dur_actual = 0.0
+
+        # Step 4: Burn UTF-8 dynamic word-pop ASS subtitles (HarfBuzz shaping=complex + Color Bible accent!)
+        master_subtitled = str(eff_out / f"master_subtitled_{target_lang}.mp4")
         if os.path.isfile(srt_path) or transcript_doc is not None:
             burned = burn_subtitles(
                 video_path=master_clean,
@@ -669,6 +786,10 @@ def assemble_master_movie(
 
         manifest.status = "completed"
         manifest.duration_seconds = round(float(duration_sec), 3)
+        snap_final = dict(manifest.config_snapshot)
+        snap_final["intro_duration_sec"] = intro_dur_actual
+        snap_final["outro_duration_sec"] = outro_dur_actual
+        manifest.config_snapshot = snap_final
         manifest.artifacts.manifest_path = str(manifest_path)
         manifest.artifacts.master_clean_video_path = master_clean
         if os.path.isfile(transcript_path):
@@ -703,6 +824,8 @@ def assemble_master_movie(
         "duration_seconds": round(float(duration_sec), 3),
         "bgm_applied": bgm_applied,
         "accent_hex": accent_hex,
+        "intro_duration_sec": intro_dur_actual,
+        "outro_duration_sec": outro_dur_actual,
         "work_dir_cleaned": bool(cleanup_res.cleaned) if cleanup_res else False,
     }
     if state is not None:
@@ -866,5 +989,6 @@ __all__ = [
     "plan_story_node",
     "production_director_node",
     "review_story_node",
+    "shift_transcript_timestamps",
     "story_architect_node",
 ]

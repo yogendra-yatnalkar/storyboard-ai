@@ -62,10 +62,18 @@ from tools.grid_panel_tool import (
     generate_storyboard_grid as _gen_grid_impl,
     slice_grid_into_panels as _slice_grid_impl,
 )
-from tools.media_tools import concatenate_scene_videos_tool_fn, mix_marker_foley
+from tools.media_tools import (
+    composite_svg_overlay_on_video,
+    concatenate_scene_videos_tool_fn,
+    mix_marker_foley,
+)
 from tools.reference_evaluator import select_scene_references as _select_refs_impl
 from tools.segmentation_tool import segment_panel
-from tools.text_overlay_tool import TextCallout, apply_text_overlays
+from tools.text_overlay_tool import (
+    TextCallout,
+    apply_text_overlays,
+    render_callout_overlay_rgba,
+)
 from tools.tts_tool import (
     SceneNarrationResult,
     slice_user_audio_segment,
@@ -94,6 +102,7 @@ class SubSceneProductionResult(BaseModel):
     motion_video_applied: bool = False
     liveliness_applied: bool = False
     svg_overlay_applied: bool = False
+    svg_overlay_stage: Optional[str] = None
     overlay_metadata_path: Optional[str] = None
     audio_path: Optional[str] = None
     video_path: Optional[str] = None
@@ -189,8 +198,9 @@ def _select_overlay_callouts_for_panel(
     target_language: str,
     color_bible: Optional[Dict[str, str]] = None,
     proactive_callouts: bool = True,
+    zero_text_in_image_gen: bool = True,
 ) -> List[TextCallout]:
-    """Return vector SVG callouts for Vision QA text fixes OR proactive whitespace callouts."""
+    """Return vector SVG callouts for planned callouts (zero-text mode), QA fixes, or proactive suggestions."""
     assessment = None
     if qa_report is not None:
         assessment = next(
@@ -217,9 +227,9 @@ def _select_overlay_callouts_for_panel(
     elif isinstance(raw_callout, str) and raw_callout.strip():
         planned_text = raw_callout.strip()
 
-    # Repair mangled/missing text when flagged by Vision QA, OR apply proactive
-    # whitespace callout proposed by Vision QA (when proactive_callouts=True).
-    should_overlay = False
+    # In zero-text mode, Nano Banana intentionally omitted all in-art text so any
+    # planned `text_callout` renders as crisp native-720p vector <svg>.
+    should_overlay = bool(zero_text_in_image_gen and planned_text)
     callout_text = planned_text
     callout_subtitle = planned_subtitle
     callout_style = planned_style
@@ -234,7 +244,11 @@ def _select_overlay_callouts_for_panel(
             callout_subtitle = assessment.recommended_subtitle or planned_subtitle
         elif planned_text and assessment.text_quality_score < 7:
             should_overlay = True
-        elif proactive_callouts and isinstance(getattr(assessment, "suggested_callout", None), dict):
+        elif (
+            not should_overlay
+            and proactive_callouts
+            and isinstance(getattr(assessment, "suggested_callout", None), dict)
+        ):
             sugg = assessment.suggested_callout or {}
             sugg_text = str(sugg.get("text") or "").strip()
             if sugg_text:
@@ -474,7 +488,10 @@ def produce_scene(
                 if single_pass_result.scene_audio_path:
                     intermediates_to_purge.append(single_pass_result.scene_audio_path)
 
-        # Step 5: Selective/Proactive SVG overlays -> Audio-First -> Frame #0 Omni -> Ink-Stroke Draw -> AVSync
+        # Step 5: Audio-First -> Frame #0 Omni -> Ink-Stroke Draw -> AVSync -> Post-Video Native-720p SVG!
+        svg_stage = str(getattr(cfg.image_gen, "svg_overlay_stage", "post_video") or "post_video").strip().lower()
+        zero_text_mode = bool(getattr(cfg.image_gen, "zero_text_in_image_gen", True))
+
         for idx, raw_panel_path in enumerate(panel_paths[:expected_panels], start=1):
             sub_plan = subscenes_plan[idx - 1] if idx - 1 < len(subscenes_plan) else {}
             subscene_id = f"{scene_id}_sub_{idx}"
@@ -485,9 +502,9 @@ def produce_scene(
             with attribution_scope(scene_id=scene_id, subscene_id=subscene_id, agent_name="SceneProducerAgent"):
                 active_panel_path = raw_panel_path
                 svg_applied = False
+                svg_stage_used: Optional[str] = None
                 overlay_meta_path: Optional[str] = None
 
-                # Selective / Proactive pure-vector SVG overlay stamped BEFORE Omni & draw!
                 callouts = _select_overlay_callouts_for_panel(
                     panel_number=idx,
                     sub_plan=sub_plan,
@@ -495,8 +512,11 @@ def produce_scene(
                     target_language=target_language,
                     color_bible=color_bible,
                     proactive_callouts=bool(getattr(cfg.image_gen, "proactive_svg_callouts", True)),
+                    zero_text_in_image_gen=zero_text_mode,
                 )
-                if callouts:
+                # Legacy pre-video mode: bake onto static panel before Omni/draw.
+                # Default post_video mode keeps artwork 100% text-free through 360p Omni & draw!
+                if callouts and svg_stage == "pre_video":
                     ov_res = apply_text_overlays(
                         panel_image_path=raw_panel_path,
                         callouts=callouts,
@@ -509,6 +529,7 @@ def produce_scene(
                     )
                     active_panel_path = ov_res.output_image_path
                     svg_applied = True
+                    svg_stage_used = "pre_video"
                     overlay_meta_path = ov_res.metadata_path
                     if overlay_meta_path:
                         overlay_metadata_paths.append(overlay_meta_path)
@@ -719,8 +740,50 @@ def produce_scene(
                     config=cfg,
                 )
                 sub_video = sync_decision.merged_video_path or active_visual_path
-                sub_dur = utils.get_video_duration(sub_video) if sub_video and os.path.exists(sub_video) else 0.0
                 draw_dur_actual = float(getattr(draw_res, "duration_sec", 0.0) or draw_target_sec or 0.0)
+
+                # Priority-1 Post-Video Native 1280x720 Pure-Vector <svg> Compositing:
+                # Composites 2x-supersampled transparent RGBA PNG strictly AFTER Omni, draw, & Liveliness
+                # with smooth fade-in right as drawing completes — zero 360p text blur!
+                if callouts and svg_stage != "pre_video" and sub_video and os.path.exists(sub_video):
+                    overlay_layer = render_callout_overlay_rgba(
+                        callouts=callouts,
+                        panel_image_path=raw_panel_path,
+                        width=cfg.execution.output_width,
+                        height=cfg.execution.output_height,
+                        color_bible=color_bible,
+                        language=target_language,
+                        safe_top_zone_pct=22.0,
+                        supersample=2,
+                        run_context=run_ctx,
+                    )
+                    if (
+                        overlay_layer is not None
+                        and overlay_layer.rgba_png_path
+                        and os.path.exists(overlay_layer.rgba_png_path)
+                    ):
+                        intermediates_to_purge.append(overlay_layer.rgba_png_path)
+                        if overlay_layer.svg_path:
+                            intermediates_to_purge.append(overlay_layer.svg_path)
+                        fade_start = max(0.0, round(draw_dur_actual - 0.35, 3))
+                        composited = composite_svg_overlay_on_video(
+                            video_path=sub_video,
+                            overlay_rgba_png=overlay_layer.rgba_png_path,
+                            fade_in_start_sec=fade_start,
+                            fade_in_dur_sec=0.35,
+                            fade_out_dur_sec=0.20,
+                            fps=cfg.execution.fps,
+                        )
+                        if composited and os.path.exists(composited):
+                            intermediates_to_purge.append(sub_video)
+                            sub_video = composited
+                            svg_applied = True
+                            svg_stage_used = "post_video"
+                            overlay_meta_path = overlay_layer.metadata_path
+                            if overlay_meta_path:
+                                overlay_metadata_paths.append(overlay_meta_path)
+
+                sub_dur = utils.get_video_duration(sub_video) if sub_video and os.path.exists(sub_video) else 0.0
                 if sub_video:
                     subscene_video_paths.append(sub_video)
                     subscene_draw_durations.append(draw_dur_actual)
@@ -743,6 +806,7 @@ def produce_scene(
                         motion_video_applied=motion_applied,
                         liveliness_applied=sync_decision.liveliness_applied,
                         svg_overlay_applied=svg_applied,
+                        svg_overlay_stage=svg_stage_used,
                         overlay_metadata_path=overlay_meta_path,
                         audio_path=sync_decision.final_audio_path or audio_path,
                         video_path=sub_video,

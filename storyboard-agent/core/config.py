@@ -86,6 +86,8 @@ class ImageGenConfig(BaseModel):
     grid_cols: int = Field(default=2, ge=1, le=4)
     panels_per_scene: int = Field(default=4, ge=1, le=16)
     proactive_svg_callouts: bool = True
+    zero_text_in_image_gen: bool = True
+    svg_overlay_stage: Literal["post_video", "pre_video"] = "post_video"
     style_preset: str = "whiteboard_selective_color"
     whiteboard_outline_style: str = DEFAULT_WHITEBOARD_STYLE
 
@@ -176,6 +178,17 @@ class SubtitlesConfig(BaseModel):
     words_per_chunk: int = Field(default=4, ge=1, le=10)
 
 
+class IntroOutroConfig(BaseModel):
+    """Language-agnostic YouTube intro and end-screen outro bumper settings."""
+
+    enabled: bool = True
+    intro_duration_sec: float = Field(default=2.5, gt=0.0, le=10.0)
+    outro_duration_sec: float = Field(default=3.0, gt=0.0, le=15.0)
+    show_title_on_intro: bool = True
+    include_chime_audio: bool = True
+    chime_volume_db: float = Field(default=-18.0, le=0.0, ge=-60.0)
+
+
 class ReferenceSearchConfig(BaseModel):
     """Free multi-engine reference image search and selection settings."""
 
@@ -259,6 +272,7 @@ class StoryboardConfig(BaseModel):
     audio: AudioConfig = Field(default_factory=AudioConfig)
     draw: DrawConfig = Field(default_factory=DrawConfig)
     subtitles: SubtitlesConfig = Field(default_factory=SubtitlesConfig)
+    intro_outro: IntroOutroConfig = Field(default_factory=IntroOutroConfig)
     reference_search: ReferenceSearchConfig = Field(default_factory=ReferenceSearchConfig)
     sam: SamConfig = Field(default_factory=SamConfig)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
@@ -425,6 +439,10 @@ def _extract_env_overrides(env: Mapping[str, str]) -> Dict[str, Any]:
         )
     if "STORYBOARD_GRID_LAYOUT" in env:
         _set("image_gen.grid_layout", env["STORYBOARD_GRID_LAYOUT"].strip())
+    if "STORYBOARD_ZERO_TEXT_IN_IMAGE_GEN" in env:
+        _set("image_gen.zero_text_in_image_gen", _parse_bool(env["STORYBOARD_ZERO_TEXT_IN_IMAGE_GEN"]))
+    if "STORYBOARD_SVG_OVERLAY_STAGE" in env:
+        _set("image_gen.svg_overlay_stage", env["STORYBOARD_SVG_OVERLAY_STAGE"].strip())
     if "STORYBOARD_LIVELINESS_ENABLED" in env:
         _set("liveliness.enabled", _parse_bool(env["STORYBOARD_LIVELINESS_ENABLED"]))
     if "STORYBOARD_BGM_ENABLED" in env:
@@ -435,6 +453,8 @@ def _extract_env_overrides(env: Mapping[str, str]) -> Dict[str, Any]:
         _set("execution.scene_transition", env["STORYBOARD_SCENE_TRANSITION"].strip())
     if "STORYBOARD_WORD_POP_SUBTITLES" in env:
         _set("subtitles.word_pop_enabled", _parse_bool(env["STORYBOARD_WORD_POP_SUBTITLES"]))
+    if "STORYBOARD_INTRO_OUTRO_ENABLED" in env:
+        _set("intro_outro.enabled", _parse_bool(env["STORYBOARD_INTRO_OUTRO_ENABLED"]))
     if "STORYBOARD_WARN_AT_USD" in env:
         _set("budget.warn_at_usd", float(env["STORYBOARD_WARN_AT_USD"]))
     if "STORYBOARD_MAX_RUN_USD" in env:

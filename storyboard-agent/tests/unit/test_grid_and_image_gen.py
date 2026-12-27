@@ -804,3 +804,70 @@ class TestGridPanelTool:
         assert "PROACTIVE VECTOR SVG CALLOUTS" in sent_prompt
         assert "#E68A00" in sent_prompt
         assert "marathi" in sent_prompt.lower()
+
+    def test_zero_text_in_image_gen_directive_and_upper_safe_zone_vision_qa(
+        self, tmp_path: Path
+    ) -> None:
+        plan = {
+            "scene_number": 1,
+            "description": "Sacred forest hermitage",
+            "panels": [
+                {
+                    "visual_description": "Sage Atri and Sati Anasuya by the river",
+                    "text_banner": "DO NOT BAKE THIS RASTER TEXT",
+                },
+                {"visual_description": "Three guests arriving at sunset"},
+            ],
+        }
+
+        # 1. Default zero_text_in_image_gen=True injects strict ZERO-TEXT directive & strips text_banner
+        zero_prompt = build_grid_prompt(plan, layout="2x2")
+        assert "STRICTLY ZERO TEXT" in zero_prompt
+        assert "top 22% safe margin" in zero_prompt
+        assert "DO NOT BAKE THIS RASTER TEXT" not in zero_prompt
+
+        # 2. Explicit zero_text_in_image_gen=False restores optional text_banner
+        legacy_prompt = build_grid_prompt(plan, layout="2x2", zero_text_in_image_gen=False)
+        assert "DO NOT BAKE THIS RASTER TEXT" in legacy_prompt
+
+        # 3. Vision QA flags unwanted raster text AND clamps suggested_callout strictly to y_pct <= 18%
+        grid_img = _make_synthetic_grid(tmp_path / "zero_text_qa.png", rows=2, cols=2)
+        qa_payload = {
+            "detected_panel_count": 4,
+            "has_hands_or_tools": False,
+            "has_panel_numbers": False,
+            "has_unwanted_raster_text": True,
+            "has_grid_artifacts": False,
+            "overall_score": 8,
+            "issues": [],
+            "panels_needing_svg_overlay": [],
+            "panel_assessments": [
+                {
+                    "panel_number": 1,
+                    "has_unwanted_raster_text": True,
+                    "detected_text": "GARBLED SIGN",
+                    "suggested_callout": {
+                        "text": "सती अनसूया • तपोवन",
+                        "x_pct": 6.0,
+                        "y_pct": 85.0,  # Bottom subtitle collision MUST be clamped <= 18.0!
+                        "max_width_pct": 44.0,
+                        "style": "card",
+                    },
+                }
+            ],
+        }
+        fake_models = _FakeModelsAPI(
+            [SimpleNamespace(text=json.dumps(qa_payload), usage_metadata=None)]
+        )
+        qa_report = evaluate_grid_quality(
+            grid_image_path=str(grid_img),
+            expected_panel_count=4,
+            target_language="marathi",
+            proactive_callouts=True,
+            client=SimpleNamespace(models=fake_models),
+        )
+        assert qa_report.has_unwanted_raster_text is True
+        assert any("raster text" in issue.lower() for issue in qa_report.issues)
+        sugg = qa_report.panel_assessments[0].suggested_callout
+        assert sugg is not None
+        assert sugg["y_pct"] <= 18.0

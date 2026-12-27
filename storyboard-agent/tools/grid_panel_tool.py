@@ -89,6 +89,7 @@ class PanelQualityAssessment(BaseModel):
     has_hands_or_tools: bool = False
     has_artifacts: bool = False
     has_panel_number: bool = False
+    has_unwanted_raster_text: bool = False
     detected_text: str = ""
     text_quality_score: int = Field(default=10, ge=0, le=10)
     needs_svg_overlay: bool = False
@@ -107,6 +108,7 @@ class GridQualityReport(BaseModel):
     detected_panel_count: int = Field(ge=0)
     has_hands_or_tools: bool = False
     has_panel_numbers: bool = False
+    has_unwanted_raster_text: bool = False
     has_grid_artifacts: bool = False
     overall_score: int = Field(default=10, ge=0, le=10)
     issues: List[str] = Field(default_factory=list)
@@ -289,6 +291,7 @@ def build_grid_prompt(
     selective_colors: Optional[Sequence[str]] = None,
     color_bible: Optional[Dict[str, str]] = None,
     style_override: Optional[str] = None,
+    zero_text_in_image_gen: Optional[bool] = None,
     config: Optional[StoryboardConfig] = None,
 ) -> str:
     """Constructs the whiteboard + selective-color storyboard grid prompt.
@@ -297,9 +300,18 @@ def build_grid_prompt(
     bold black marker outlines, flat minimalist strokes, 1-2 vibrant selective-color
     focal elements per panel (pinned to ``color_bible`` hexes when provided), ZERO
     hands/arms/markers/pens, ZERO cross-hatching or heavy shading, and ZERO panel numbers.
+    When ``zero_text_in_image_gen=True`` (Priority-1 default), enforces strictly
+    zero raster text/banners inside artwork and reserves a clean top 22% #FFFFFF
+    margin for post-Omni 2x-supersampled native 1280x720 vector ``<svg>`` callouts.
     """
+    eff_cfg = config or get_current_config()
+    eff_zero_text = (
+        bool(zero_text_in_image_gen)
+        if zero_text_in_image_gen is not None
+        else bool(getattr(eff_cfg.image_gen, "zero_text_in_image_gen", True))
+    )
     eff_rows, eff_cols = resolve_grid_layout(
-        layout=layout, rows=rows, cols=cols, config=config
+        layout=layout, rows=rows, cols=cols, config=eff_cfg
     )
     panel_count = eff_rows * eff_cols
     layout_tag = f"{eff_cols}x{eff_rows}"
@@ -322,7 +334,7 @@ def build_grid_prompt(
         extra_parts: List[str] = []
         if panel.get("selective_color_focus"):
             extra_parts.append(f"Selective color focal accent: {panel['selective_color_focus']}.")
-        if panel.get("text_banner"):
+        if not eff_zero_text and panel.get("text_banner"):
             extra_parts.append(
                 f'Include a clean hand-drawn whiteboard title banner reading "{panel["text_banner"]}".'
             )
@@ -346,6 +358,19 @@ def build_grid_prompt(
         else ""
     )
 
+    if eff_zero_text:
+        text_policy_line = (
+            "- ZERO-TEXT NEGATIVE DIRECTIVE (CRITICAL): STRICTLY ZERO TEXT, ZERO WORDS, "
+            "ZERO LETTERS, ZERO BANNERS, ZERO SIGNS, ZERO LABELS, ZERO CAPTIONS, ZERO NUMBERS "
+            "anywhere inside the artwork! Pure visual whiteboard illustration ONLY, keeping "
+            "the top 22% safe margin clean #FFFFFF for crisp post-video vector callouts."
+        )
+    else:
+        text_policy_line = (
+            "- Include stylized whiteboard title banners ONLY when explicitly requested in a cell; "
+            "otherwise leave clean breathing room."
+        )
+
     return (
         f"Create a master {layout_tag} whiteboard storyboard grid ({eff_cols} columns x "
         f"{eff_rows} rows = exactly {panel_count} rectangular panels) separated by clean, wide "
@@ -366,8 +391,7 @@ def build_grid_prompt(
         "COMPOSITION & NEGATIVE SPACE:\n"
         "- Maintain generous pure-white negative space and clear silhouette separation around "
         "every character and focal object so scenes read cleanly and animate smoothly.\n"
-        "- Include stylized whiteboard title banners ONLY when explicitly requested in a cell; "
-        "otherwise leave clean breathing room.\n\n"
+        f"{text_policy_line}\n\n"
         f"THE {panel_count} SEQUENTIAL PANELS:\n"
         + "\n".join(panel_lines)
     )
@@ -943,15 +967,28 @@ def evaluate_grid_quality(
         )
 
     proactive_directive = ""
+    eff_zero_text = bool(getattr(cfg.image_gen, "zero_text_in_image_gen", True))
     if proactive_callouts:
         proactive_directive = (
             "5. PROACTIVE VECTOR SVG CALLOUTS (0 or 1 per panel): For each panel that has generous "
-            "open #FFFFFF whitespace (especially upper corners or top band) AND lacks clean baked text, "
-            "proactively propose a crisp, high-impact 2-4 word keyword/date/title callout in "
-            f"'{eff_lang}' (native script, e.g. Marathi Devanagari if marathi) inside 'suggested_callout' "
-            f"using accent color '{default_accent_hex}'. Set 'suggested_callout' to null whenever a panel "
-            "is already visually full or already displays clear legible text — never clutter!\n"
+            "open #FFFFFF whitespace in the UPPER SAFE ZONE (strictly y_pct <= 18%, avoiding bottom "
+            "subtitles at y > 82%!), proactively propose a crisp, high-impact 2-4 word keyword/date/title "
+            f"callout in '{eff_lang}' (native script, e.g. Marathi Devanagari if marathi) inside "
+            f"'suggested_callout' using accent color '{default_accent_hex}'. Set 'suggested_callout' "
+            "to null whenever a panel's upper zone is crowded — never clutter!\n"
         )
+
+    raster_text_rule = (
+        "4. UNWANTED RASTER TEXT CHECK (CRITICAL): Panels MUST be 100% pure visual artwork with ZERO "
+        "baked/garbled raster text, letters, banners, or signs! Flag any unwanted or garbled raster "
+        "text inside a panel with has_unwanted_raster_text=true and add a clear defect note in issues.\n"
+        if eff_zero_text
+        else (
+            "4. Missing, misspelled, blurry, or mangled in-image text that should be fixed or "
+            "enhanced with a clean vector SVG callout overlay (provide a clean whitespace_box_pct "
+            "{x, y, w, h} in percentages 0-100 where an SVG callout fits without touching ink).\n"
+        )
+    )
 
     image_inventory = ", ".join(label for label, _ in image_paths)
     prompt = (
@@ -966,15 +1003,14 @@ def evaluate_grid_quality(
         "1. Exact panel count.\n"
         "2. Any forbidden human hands, arms, markers, pens, or drawing tools.\n"
         "3. Any unwanted panel index numbers ('1', 'P1', 'Panel 1') or dark border bleed.\n"
-        "4. Missing, misspelled, blurry, or mangled in-image text that should be fixed or "
-        "enhanced with a clean vector SVG callout overlay (provide a clean whitespace_box_pct "
-        "{x, y, w, h} in percentages 0-100 where an SVG callout fits without touching ink).\n"
+        f"{raster_text_rule}"
         f"{proactive_directive}\n"
         "Return ONLY valid JSON with exact schema:\n"
         "{\n"
         '  "detected_panel_count": <int>,\n'
         '  "has_hands_or_tools": <bool>,\n'
         '  "has_panel_numbers": <bool>,\n'
+        '  "has_unwanted_raster_text": <bool>,\n'
         '  "has_grid_artifacts": <bool>,\n'
         '  "overall_score": <int 1-10>,\n'
         '  "issues": [<string>, ...],\n'
@@ -985,6 +1021,7 @@ def evaluate_grid_quality(
         '      "has_hands_or_tools": <bool>,\n'
         '      "has_artifacts": <bool>,\n'
         '      "has_panel_number": <bool>,\n'
+        '      "has_unwanted_raster_text": <bool>,\n'
         '      "detected_text": "<string>",\n'
         '      "text_quality_score": <int 0-10>,\n'
         '      "needs_svg_overlay": <bool>,\n'
@@ -1071,21 +1108,18 @@ def evaluate_grid_quality(
 
     assessments: List[PanelQualityAssessment] = []
     for raw_item in parsed.get("panel_assessments") or []:
-        if isinstance(raw_item, dict):
-            try:
-                assessment = PanelQualityAssessment.model_validate(raw_item)
-                if assessment.suggested_callout and isinstance(assessment.suggested_callout, dict):
-                    sugg = dict(assessment.suggested_callout)
-                    if str(sugg.get("text") or "").strip():
-                        sugg.setdefault("color", default_accent_hex)
-                        sugg.setdefault("language", eff_lang)
-                        sugg.setdefault("style", "card")
-                        assessment = assessment.model_copy(update={"suggested_callout": sugg})
-                    else:
-                        assessment = assessment.model_copy(update={"suggested_callout": None})
-                assessments.append(assessment)
-            except Exception:  # pylint: disable=broad-exception-caught
-                continue
+        if not isinstance(raw_item, dict):
+            continue
+        try:
+            assessment = PanelQualityAssessment.model_validate(raw_item)
+        except Exception:  # pylint: disable=broad-exception-caught
+            continue
+        norm_sugg = _normalize_suggested_callout(
+            assessment.suggested_callout,
+            default_accent_hex=default_accent_hex,
+            eff_lang=eff_lang,
+        )
+        assessments.append(assessment.model_copy(update={"suggested_callout": norm_sugg}))
 
     detected_count = int(parsed.get("detected_panel_count", len(assessments) or eff_expected))
     has_hands = bool(parsed.get("has_hands_or_tools", False)) or any(
@@ -1093,6 +1127,9 @@ def evaluate_grid_quality(
     )
     has_numbers = bool(parsed.get("has_panel_numbers", False)) or any(
         item.has_panel_number for item in assessments
+    )
+    has_unwanted_text = bool(parsed.get("has_unwanted_raster_text", False)) or any(
+        item.has_unwanted_raster_text for item in assessments
     )
     has_artifacts = bool(parsed.get("has_grid_artifacts", False)) or any(
         item.has_artifacts for item in assessments
@@ -1115,6 +1152,8 @@ def evaluate_grid_quality(
         )
     if has_hands:
         issues.append("Forbidden hands/arms/drawing tools detected in grid.")
+    if eff_zero_text and has_unwanted_text:
+        issues.append("Unwanted garbled/baked raster text detected inside panel artwork.")
 
     passed = (
         detected_count == eff_expected
@@ -1128,6 +1167,7 @@ def evaluate_grid_quality(
         detected_panel_count=detected_count,
         has_hands_or_tools=has_hands,
         has_panel_numbers=has_numbers,
+        has_unwanted_raster_text=has_unwanted_text,
         has_grid_artifacts=has_artifacts,
         overall_score=overall_score,
         issues=issues,
@@ -1135,6 +1175,31 @@ def evaluate_grid_quality(
         panel_assessments=assessments,
         model_id=qa_model,
     )
+
+
+def _normalize_suggested_callout(
+    raw_callout: Any,
+    default_accent_hex: str,
+    eff_lang: str,
+) -> Optional[Dict[str, Any]]:
+    """Normalizes Vision QA ``suggested_callout`` and clamps strictly to upper safe zone."""
+    if not isinstance(raw_callout, dict):
+        return None
+    if not str(raw_callout.get("text") or "").strip():
+        return None
+    sugg = dict(raw_callout)
+    sugg.setdefault("color", default_accent_hex)
+    sugg.setdefault("language", eff_lang)
+    sugg.setdefault("style", "card")
+    raw_y = sugg.get("y_pct")
+    if raw_y is None:
+        sugg["y_pct"] = 4.0
+    else:
+        try:
+            sugg["y_pct"] = round(max(2.0, min(18.0, float(raw_y))), 2)
+        except (TypeError, ValueError):
+            sugg["y_pct"] = 4.0
+    return sugg
 
 
 def has_grid_blocker(has_grid_artifacts: bool, overall_score: int) -> bool:

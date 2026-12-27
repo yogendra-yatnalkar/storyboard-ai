@@ -127,6 +127,20 @@ class OverlayResult(BaseModel):
     whitespace_nudged: bool = False
 
 
+class OverlayLayerResult(BaseModel):
+    """Transparent 1280x720 RGBA vector overlay layer for post-video compositing."""
+
+    rgba_png_path: str
+    metadata_path: str
+    svg_path: str
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    callout_count: int = Field(ge=0)
+    callouts: List[TextCallout] = Field(default_factory=list)
+    language: str = "english"
+    supersample: int = Field(default=2, ge=1)
+
+
 # ---------------------------------------------------------------------------
 # Script Detection & Font Stack Resolution
 # ---------------------------------------------------------------------------
@@ -251,12 +265,15 @@ def find_whitespace_box(
     ink_threshold: float = 235.0,
     max_ink_ratio: float = 0.015,
     margin_pct: float = 2.5,
+    max_y_bottom_pct: Optional[float] = None,
 ) -> WhitespaceBox:
     """Verifies or locates a clean pure-white box without colliding with drawn ink.
 
     Uses a luminance integral image for fast exact ink-density scoring across the
     canvas. If ``desired_x_pct`` and ``desired_y_pct`` are provided and already clean,
     returns them unchanged; otherwise nudges smoothly to the nearest clean whitespace.
+    When ``max_y_bottom_pct`` is specified (e.g., ``22.0`` for top safe zone), strictly
+    constrains search to keep callouts inside the upper zone above bottom subtitles.
     """
     lum = _load_luminance_map(image_or_path)
     img_h, img_w = lum.shape[:2]
@@ -280,7 +297,11 @@ def find_whitespace_box(
         ) / max(1.0, area)
 
     max_x_pct = max(margin_pct, 100.0 - eff_w_pct - margin_pct)
-    max_y_pct = max(margin_pct, 100.0 - eff_h_pct - margin_pct)
+    if max_y_bottom_pct is not None:
+        eff_max_bottom = max(eff_h_pct + margin_pct, min(80.0, float(max_y_bottom_pct)))
+        max_y_pct = max(margin_pct, eff_max_bottom - eff_h_pct)
+    else:
+        max_y_pct = max(margin_pct, 100.0 - eff_h_pct - margin_pct)
 
     # 1. Check requested coordinates first
     if desired_x_pct is not None and desired_y_pct is not None:
@@ -704,10 +725,13 @@ def render_svg_overlay_rgba(
     callouts: Sequence[TextCallout],
     width: int = 1280,
     height: int = 720,
+    supersample: int = 1,
 ) -> Tuple[Image.Image, str]:
-    """Renders vector callouts at 1:1 transparent alpha via PyMuPDF (``fitz``).
+    """Renders vector callouts at transparent alpha via PyMuPDF (``fitz``).
 
     - Always produces the full standalone ``<svg>`` markup.
+    - Supports ``supersample >= 1`` (e.g. ``2`` renders at ``2560x1440`` and Lanczos
+      downsamples to ultra-crisp native ``1280x720`` transparent RGBA!).
     - For Latin text, rasterizes the pure ``<svg>`` directly via ``fitz.open(..., filetype="svg")``.
     - For complex Indic / Devanagari scripts, renders the pure ``<svg>`` vector chrome
       plus HarfBuzz-shaped vector text via ``page.insert_htmlbox`` on the same MuPDF
@@ -717,6 +741,8 @@ def render_svg_overlay_rgba(
     if not callouts:
         return Image.new("RGBA", (width, height), (0, 0, 0, 0)), full_svg_str
 
+    ss_factor = max(1, min(4, int(supersample)))
+    render_matrix = fitz.Matrix(float(ss_factor), float(ss_factor))
     needs_harfbuzz = any(
         has_complex_script(f"{c.text} {c.subtitle or ''}", c.language) for c in callouts
     )
@@ -724,7 +750,7 @@ def render_svg_overlay_rgba(
     if not needs_harfbuzz:
         svg_doc = fitz.open(stream=full_svg_str.encode("utf-8"), filetype="svg")
         try:
-            pix = svg_doc[0].get_pixmap(matrix=fitz.Matrix(1, 1), alpha=True)
+            pix = svg_doc[0].get_pixmap(matrix=render_matrix, alpha=True)
             overlay = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
         finally:
             svg_doc.close()
@@ -764,7 +790,7 @@ def render_svg_overlay_rgba(
                 )
                 page.insert_htmlbox(rect, snippet)
 
-            pix = page.get_pixmap(matrix=fitz.Matrix(1, 1), alpha=True)
+            pix = page.get_pixmap(matrix=render_matrix, alpha=True)
             overlay = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
         finally:
             chrome_pdf.close()
@@ -1006,6 +1032,134 @@ def rerender_overlays_for_translation(
     )
 
 
+def render_callout_overlay_rgba(
+    callouts: Sequence[Union[TextCallout, Mapping[str, Any]]],
+    panel_image_path: Optional[str] = None,
+    width: int = 1280,
+    height: int = 720,
+    output_png_path: Optional[str] = None,
+    color_bible: Optional[Dict[str, str]] = None,
+    language: str = "english",
+    safe_top_zone_pct: float = 22.0,
+    supersample: int = 2,
+    run_context: Optional[RunContext] = None,
+) -> Optional[OverlayLayerResult]:
+    """Renders 2x-supersampled pure-vector ``<svg>`` callouts into a transparent RGBA PNG.
+
+    Designed for Priority-1 post-Omni native ``1280x720`` video compositing:
+    - Uses ``panel_image_path`` (when provided) ONLY to locate clean open ``#FFFFFF``
+      whitespace inside the top safe zone (``y <= safe_top_zone_pct``, strictly
+      avoiding bottom subtitles ``y > 82%``) — NEVER modifies or bakes onto panel pixels!
+    - Renders via PyMuPDF (``fitz``) + HarfBuzz at ``supersample`` resolution (default
+      ``2x`` = ``2560x1440`` downsampled Lanczos -> razor-sharp native ``1280x720`` RGBA
+      PNG with exact ``alpha == 0`` outside callout chrome).
+    """
+    if not callouts:
+        return None
+
+    ctx = run_context or get_current_run_context()
+    eff_lang = normalize_language_name(
+        language or (ctx.target_language if ctx is not None else "english")
+    )
+    parsed_callouts = _normalize_callouts(
+        callouts, default_language=eff_lang, color_bible=color_bible
+    )
+    if not parsed_callouts:
+        return None
+
+    eff_w = int(width)
+    eff_h = int(height)
+    panel_rgba: Optional[Image.Image] = None
+    abs_panel_path = ""
+    if panel_image_path and os.path.isfile(panel_image_path):
+        abs_panel_path = os.path.abspath(panel_image_path)
+        with Image.open(abs_panel_path) as opened:
+            panel_rgba = opened.convert("RGBA")
+            if panel_rgba.size != (eff_w, eff_h):
+                panel_rgba = panel_rgba.resize((eff_w, eff_h), Image.Resampling.LANCZOS)
+
+    eff_safe_top = max(12.0, min(40.0, float(safe_top_zone_pct)))
+    placed_callouts: List[TextCallout] = []
+    occupied: List[Tuple[float, float, float, float]] = []
+
+    for callout in parsed_callouts:
+        est_geom = _compute_callout_geometry(callout, width=eff_w, height=eff_h)
+        est_h_pct = max(8.0, min(eff_safe_top - 2.0, (est_geom["h"] / float(eff_h)) * 100.0))
+        max_top_y_pct = max(2.0, min(18.0, eff_safe_top - est_h_pct))
+
+        desired_y = (
+            min(max_top_y_pct, float(callout.y_pct))
+            if callout.y_pct is not None
+            else None
+        )
+
+        if panel_rgba is not None:
+            ws_box = find_whitespace_box(
+                panel_rgba,
+                desired_x_pct=callout.x_pct,
+                desired_y_pct=desired_y,
+                width_pct=callout.max_width_pct,
+                height_pct=est_h_pct,
+                occupied_boxes=occupied,
+                max_y_bottom_pct=eff_safe_top,
+            )
+            clamped_y = round(max(2.0, min(max_top_y_pct, ws_box.y_pct)), 2)
+            placed = callout.model_copy(update={"x_pct": ws_box.x_pct, "y_pct": clamped_y})
+            occupied.append((ws_box.x_pct, clamped_y, ws_box.w_pct, est_h_pct))
+        else:
+            fallback_x = float(callout.x_pct) if callout.x_pct is not None else 4.0
+            fallback_y = desired_y if desired_y is not None else 3.0
+            fallback_y = round(max(2.0, min(max_top_y_pct, fallback_y)), 2)
+            placed = callout.model_copy(update={"x_pct": fallback_x, "y_pct": fallback_y})
+            occupied.append((fallback_x, fallback_y, callout.max_width_pct, est_h_pct))
+
+        placed_callouts.append(placed)
+
+    ss_factor = max(1, min(4, int(supersample)))
+    overlay_rgba, svg_markup = render_svg_overlay_rgba(
+        placed_callouts, width=eff_w, height=eff_h, supersample=ss_factor
+    )
+
+    if output_png_path:
+        out_png = os.path.abspath(output_png_path)
+        os.makedirs(os.path.dirname(out_png), exist_ok=True)
+        base_stem = str(Path(out_png).with_suffix(""))
+    else:
+        out_dir = _resolve_overlay_output_dir(output_dir=None, run_context=ctx)
+        token = uuid.uuid4().hex[:8]
+        out_png = os.path.abspath(os.path.join(out_dir, f"overlay_rgba_{token}.png"))
+        base_stem = str(Path(out_png).with_suffix(""))
+
+    out_svg = os.path.abspath(f"{base_stem}.svg")
+    out_meta = os.path.abspath(f"{base_stem}.meta.json")
+
+    overlay_rgba.save(out_png, format="PNG")
+    Path(out_svg).write_text(svg_markup, encoding="utf-8")
+
+    meta_obj = PanelOverlayMetadata(
+        source_panel_path=abs_panel_path,
+        rendered_panel_path=out_png,
+        svg_path=out_svg,
+        canvas_width=eff_w,
+        canvas_height=eff_h,
+        language=eff_lang,
+        callouts=placed_callouts,
+    )
+    save_overlay_metadata(meta_obj, out_meta)
+
+    return OverlayLayerResult(
+        rgba_png_path=out_png,
+        metadata_path=out_meta,
+        svg_path=out_svg,
+        width=eff_w,
+        height=eff_h,
+        callout_count=len(placed_callouts),
+        callouts=placed_callouts,
+        language=eff_lang,
+        supersample=ss_factor,
+    )
+
+
 def text_overlay_tool_fn(
     panel_image_path: str,
     callouts: Sequence[Union[TextCallout, Mapping[str, Any]]],
@@ -1035,6 +1189,7 @@ def load_overlay_metadata_dict(path: Union[str, Path]) -> Dict[str, Any]:
 
 __all__ = [
     "CalloutStyle",
+    "OverlayLayerResult",
     "OverlayResult",
     "PanelOverlayMetadata",
     "TextCallout",
@@ -1046,6 +1201,7 @@ __all__ = [
     "has_complex_script",
     "load_overlay_metadata",
     "load_overlay_metadata_dict",
+    "render_callout_overlay_rgba",
     "render_svg_overlay_rgba",
     "rerender_overlays_for_translation",
     "resolve_font_stack",

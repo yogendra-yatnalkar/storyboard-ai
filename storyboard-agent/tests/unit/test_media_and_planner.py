@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
+import fitz
 import numpy as np
 import pytest
 
@@ -591,6 +592,129 @@ def test_word_pop_ass_marathi_devanagari_whole_word_safety_and_burn(tmp_path: Pa
     assert burned is not None and Path(burned).is_file()
     assert Path(burned).stat().st_size > 0
     assert not list(tmp_path.glob("sub_tmp_*.ass"))
+
+
+def _extract_frame_gray_array(
+    video_path: Path,
+    timestamp_sec: float,
+    width: int = 1280,
+    height: int = 720,
+) -> np.ndarray:
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-ss",
+        f"{timestamp_sec:.3f}",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    return np.frombuffer(proc.stdout, dtype=np.uint8).reshape(height, width)
+
+
+def test_composite_svg_overlay_on_video_real_ffmpeg_alpha_fade_and_audio_preservation(tmp_path: Path) -> None:
+    """Composite a 1280x720 Marathi Devanagari RGBA PNG post-video with smooth alpha fade & lossless audio."""
+    vid = _make_video(
+        tmp_path / "post_omni_clean.mp4",
+        duration_sec=2.5,
+        width=1280,
+        height=720,
+        fps=24,
+        with_audio=True,
+        color="white",
+        audio_freq_hz=440,
+    )
+    svg_markup = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">'
+        '<rect x="44" y="24" width="480" height="84" rx="14" '
+        'fill="#FFFDF8" stroke="#E68A00" stroke-width="5"/>'
+        '<rect x="44" y="24" width="14" height="84" rx="4" fill="#E68A00"/>'
+        '<text x="78" y="78" font-family="Noto Sans Devanagari, Nirmala UI, sans-serif" '
+        'font-size="34" font-weight="700" fill="#111827">श्री दत्तात्रेय • चित्रकूट</text>'
+        "</svg>"
+    )
+    overlay_png = tmp_path / "marathi_callout_rgba.png"
+    svg_doc = fitz.open(stream=svg_markup.encode("utf-8"), filetype="svg")
+    try:
+        svg_doc[0].get_pixmap(alpha=True).save(str(overlay_png))
+    finally:
+        svg_doc.close()
+
+    comp_out = tmp_path / "post_omni_with_svg.mp4"
+    result = media_tools.composite_svg_overlay_on_video(
+        video_path=vid,
+        overlay_rgba_png=overlay_png,
+        output_path=comp_out,
+        fade_in_start_sec=0.60,
+        fade_in_dur_sec=0.35,
+        fade_out_dur_sec=0.20,
+        fps=24,
+    )
+
+    assert result is not None
+    out_file = Path(result)
+    assert out_file == comp_out.resolve() and out_file.is_file()
+
+    stream = _probe_video_stream(out_file)
+    assert (stream["width"], stream["height"]) == (1280, 720)
+    assert stream["avg_frame_rate"] == "24/1"
+    assert stream["pix_fmt"] == "yuv420p"
+    assert utils.has_audio_stream(out_file) is True
+    assert abs(utils.get_video_duration(out_file) - 2.5) < 0.15
+
+    # Audio preserved intact (non-zero RMS)
+    pcm = _decode_mono_pcm(out_file, sample_rate=44100)
+    rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
+    assert rms > 2000.0
+
+    # t=0.10s pre-fade: top 22% safe zone is 100% pure clean #FFFFFF
+    frame_pre = _extract_frame_gray_array(out_file, timestamp_sec=0.10)
+    assert float(frame_pre[:160, :].mean()) >= 253.0
+    assert int(frame_pre[:160, :].min()) >= 250
+
+    # t=1.30s post-fade: crisp dark Marathi text + card in top 22%, bottom untouched #FFFFFF
+    frame_mid = _extract_frame_gray_array(out_file, timestamp_sec=1.30)
+    assert float(frame_mid[:160, :].mean()) < 252.0
+    assert int(frame_mid[:160, :].min()) < 100
+    assert float(frame_mid[200:, :].mean()) >= 253.0
+
+    # t=2.45s fade-out: alpha dissolves smoothly back toward #FFFFFF
+    frame_end = _extract_frame_gray_array(out_file, timestamp_sec=2.45)
+    assert float(frame_end[:160, :].mean()) > float(frame_mid[:160, :].mean())
+
+    # Silent video path also succeeds cleanly without adding an audio track
+    silent_vid = _make_video(
+        tmp_path / "silent_clean.mp4",
+        duration_sec=1.5,
+        width=1280,
+        height=720,
+        fps=24,
+        with_audio=False,
+        color="white",
+    )
+    silent_comp = media_tools.composite_svg_overlay_on_video(
+        video_path=silent_vid,
+        overlay_rgba_png=overlay_png,
+        output_path=tmp_path / "silent_with_svg.mp4",
+        fade_in_start_sec=0.0,
+        fade_in_dur_sec=0.25,
+        fade_out_dur_sec=0.15,
+        fps=24,
+    )
+    assert silent_comp is not None and Path(silent_comp).is_file()
+    assert utils.has_audio_stream(silent_comp) is False
+    silent_stream = _probe_video_stream(Path(silent_comp))
+    assert (silent_stream["width"], silent_stream["height"]) == (1280, 720)
+    assert silent_stream["avg_frame_rate"] == "24/1"
+    assert silent_stream["pix_fmt"] == "yuv420p"
 
 
 def test_merge_audio_video_tpad_and_apad_in_work_dir(tmp_path: Path) -> None:

@@ -75,6 +75,8 @@ class TestStoryboardConfig:
         assert cfg.image_gen.grid_cols == 2
         assert cfg.image_gen.panels_per_scene == 4
         assert cfg.image_gen.proactive_svg_callouts is True
+        assert cfg.image_gen.zero_text_in_image_gen is True
+        assert cfg.image_gen.svg_overlay_stage == "post_video"
         assert cfg.models.tts == "gemini-3.8-flash-tts"
         assert cfg.tts.voice == "Sulafat"
         assert cfg.tts.single_pass_scene_narration is True
@@ -124,6 +126,13 @@ class TestStoryboardConfig:
 
         assert cfg.subtitles.word_pop_enabled is True
         assert cfg.subtitles.words_per_chunk == 4
+
+        assert cfg.intro_outro.enabled is True
+        assert cfg.intro_outro.intro_duration_sec == pytest.approx(2.5)
+        assert cfg.intro_outro.outro_duration_sec == pytest.approx(3.0)
+        assert cfg.intro_outro.show_title_on_intro is True
+        assert cfg.intro_outro.include_chime_audio is True
+        assert cfg.intro_outro.chime_volume_db == pytest.approx(-18.0)
 
         assert cfg.execution.fps == 24
         assert cfg.execution.scene_transition == "fadewhite"
@@ -262,6 +271,13 @@ class TestStoryboardConfig:
         assert cfg_rv3.subtitles.word_pop_enabled is False
         assert cfg_rv3.subtitles.words_per_chunk == 5
         assert cfg_rv3.image_gen.proactive_svg_callouts is False
+        cfg_pre = cfg_default.with_overrides(
+            {"image_gen.zero_text_in_image_gen": False, "image_gen.svg_overlay_stage": "pre_video"}
+        )
+        assert cfg_pre.image_gen.zero_text_in_image_gen is False
+        assert cfg_pre.image_gen.svg_overlay_stage == "pre_video"
+        with pytest.raises(ValidationError):
+            StoryboardConfig.model_validate({"image_gen": {"svg_overlay_stage": "mid_video"}})
         with pytest.raises(ValidationError):
             StoryboardConfig.model_validate({"draw": {"style": "invalid_style"}})
         with pytest.raises(ValidationError):
@@ -272,6 +288,28 @@ class TestStoryboardConfig:
             StoryboardConfig.model_validate({"execution": {"scene_breath_sec": -0.5}})
         with pytest.raises(ValidationError):
             StoryboardConfig.model_validate({"subtitles": {"words_per_chunk": 0}})
+
+        # IntroOutroConfig overrides & validation
+        cfg_io = cfg_default.with_overrides(
+            {
+                "intro_outro.enabled": False,
+                "intro_outro.intro_duration_sec": 2.0,
+                "intro_outro.outro_duration_sec": 4.0,
+                "intro_outro.show_title_on_intro": False,
+                "intro_outro.include_chime_audio": False,
+                "intro_outro.chime_volume_db": -22.0,
+            }
+        )
+        assert cfg_io.intro_outro.enabled is False
+        assert cfg_io.intro_outro.intro_duration_sec == pytest.approx(2.0)
+        assert cfg_io.intro_outro.outro_duration_sec == pytest.approx(4.0)
+        assert cfg_io.intro_outro.show_title_on_intro is False
+        assert cfg_io.intro_outro.include_chime_audio is False
+        assert cfg_io.intro_outro.chime_volume_db == pytest.approx(-22.0)
+        with pytest.raises(ValidationError):
+            StoryboardConfig.model_validate({"intro_outro": {"intro_duration_sec": 0.0}})
+        with pytest.raises(ValidationError):
+            StoryboardConfig.model_validate({"intro_outro": {"chime_volume_db": 5.0}})
 
     @pytest.mark.parametrize(
         ("instruction", "explicit", "expected"),
@@ -419,6 +457,8 @@ class TestModelCapabilityRegistry:
         assert legacy_config.LIVELINESS_THINKING_LEVEL == "medium"
         assert legacy_config.LIVELINESS_FPS == 24
         assert legacy_config.PROACTIVE_SVG_CALLOUTS is True
+        assert legacy_config.ZERO_TEXT_IN_IMAGE_GEN is True
+        assert legacy_config.SVG_OVERLAY_STAGE == "post_video"
         assert legacy_config.ENABLE_BGM is True
         assert legacy_config.BGM_DUCK_VOLUME_DB == pytest.approx(-22.0)
         assert legacy_config.SINGLE_PASS_SCENE_NARRATION is True
@@ -432,6 +472,12 @@ class TestModelCapabilityRegistry:
         assert legacy_config.SCENE_BREATH_SEC == pytest.approx(0.65)
         assert legacy_config.WORD_POP_SUBTITLES is True
         assert legacy_config.SUBTITLES_WORDS_PER_CHUNK == 4
+        assert legacy_config.ENABLE_INTRO_OUTRO is True
+        assert legacy_config.INTRO_DURATION_SEC == pytest.approx(2.5)
+        assert legacy_config.OUTRO_DURATION_SEC == pytest.approx(3.0)
+        assert legacy_config.SHOW_TITLE_ON_INTRO is True
+        assert legacy_config.INCLUDE_CHIME_AUDIO is True
+        assert legacy_config.CHIME_VOLUME_DB == pytest.approx(-18.0)
         assert legacy_config.TTS_MODEL == "gemini-3.8-flash-tts"
         assert legacy_config.DEFAULT_TTS_VOICE == "Sulafat"
         assert legacy_config.USE_MOTION_FIRST_FRAME_FOR_DRAWING is True
