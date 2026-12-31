@@ -16,8 +16,10 @@ from core.config import PricingConfig, StoryboardConfig
 from core.pricing_registry import PricingRegistry
 from core.run_context import create_run_context, run_context_scope
 from tools.canvas_animator import (
+    MOTION_PRIMITIVES_JS_PATH,
     detect_browser_executable,
     extract_sam_rgba_layers,
+    load_motion_primitives_js,
     render_canvas_animation,
     render_canvas_animation_async,
     render_layered_motion_fallback,
@@ -370,3 +372,167 @@ class TestCanvasAnimatorPlaywrightAndFallback:
         assert c2d_res.video_path is not None and Path(c2d_res.video_path).stat().st_size > 10_000
         probe = _ffprobe_json(Path(c2d_res.video_path))
         assert float(probe["format"]["duration"]) == pytest.approx(4.0, abs=0.15)
+
+    def test_motion_primitives_library_source_exposes_all_required_sb_apis(self) -> None:
+        """Verify motion_primitives.js exists, is deterministic, and exports every window.SB API."""
+        assert Path(MOTION_PRIMITIVES_JS_PATH).is_file()
+        src = load_motion_primitives_js()
+        assert "Math.random" not in src
+        for api_name in (
+            "clamp",
+            "lerp",
+            "easeOutCubic",
+            "easeInOutCubic",
+            "easeOutBack",
+            "spring",
+            "pulse",
+            "applyCamera",
+            "drawLayerFloat",
+            "drawLayerSway",
+            "drawLayerPulse",
+            "drawLayerOrbit",
+            "drawSvgPath",
+            "drawAnimatedArrow",
+            "drawFlowParticles",
+            "drawDataChart",
+            "drawMarkerHighlight",
+            "drawMagneticRings",
+            "drawSparkleField",
+            "drawFocusHalo",
+            "renderWebGLGlow",
+        ):
+            assert f"{api_name}:" in src, f"Missing SB.{api_name} export in motion_primitives.js"
+
+    def test_real_chrome_sb_motion_primitives_chart_arrow_particles_float_webgl_and_t0_continuity(
+        self, tmp_path: Path
+    ) -> None:
+        """Real offline Chrome render exercising window.SB primitives @ 1280x720 24fps + t=0 continuity."""
+        if not detect_browser_executable():
+            pytest.skip("No local Chrome/Edge/Chromium binary installed on host.")
+
+        panel = _make_whiteboard_panel(tmp_path / "panel_sb.png")
+        seg_json = _make_sam_json(tmp_path / "seg_sb.json")
+        extracted = extract_sam_rgba_layers(
+            str(panel), str(seg_json), work_dir=str(tmp_path / "sb_layers")
+        )
+
+        # 5-arg renderFrame(ctx, t, duration, assets, SB) exercising all RV4 SB.* primitives
+        js_code = """
+        function renderFrame(ctx, t, duration, assets, SB) {
+            if (!SB || typeof SB.drawDataChart !== 'function') {
+                throw new Error('window.SB motion primitives toolkit was not injected!');
+            }
+            const p = duration > 0 ? SB.clamp(t / duration, 0, 1) : 0;
+
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, assets.width, assets.height);
+            ctx.save();
+            SB.applyCamera(ctx, {
+                zoom: SB.lerp(1.0, 1.02, SB.easeInOutCubic(p)),
+                panX: 0,
+                panY: 0,
+                focusX: 640,
+                focusY: 360,
+            });
+            ctx.drawImage(assets.backdrop, 0, 0, assets.width, assets.height);
+
+            // SAM RGBA layers stay at exact identity at t = 0, then float & pulse smoothly
+            if (assets.layers[0]) {
+                SB.drawLayerFloat(ctx, assets.layers[0], t, 14, 1.2);
+            }
+            if (assets.layers[1]) {
+                SB.drawLayerPulse(ctx, assets.layers[1], t, 0.04, '#E68A00');
+            }
+            if (t > 0) {
+                SB.renderWebGLGlow(ctx, 320, 360, 145, t, '#E68A00');
+                SB.drawFocusHalo(ctx, 320, 360, 126, t, '#C62828');
+                SB.drawMagneticRings(ctx, 320, 360, t, '#E68A00', 165, 3);
+                SB.drawMarkerHighlight(ctx, 195, 495, 250, 32, SB.clamp(p * 1.6, 0, 1), '#FDE047');
+
+                const tradeCurve = [
+                    [445, 345],
+                    [515, 285],
+                    [585, 310],
+                    [655, 255],
+                ];
+                SB.drawAnimatedArrow(ctx, tradeCurve, SB.clamp(p * 1.4, 0, 1), '#E68A00', 7);
+                SB.drawFlowParticles(ctx, tradeCurve, t, 6, '#C62828', 7);
+
+                SB.drawDataChart(ctx, {
+                    type: 'line',
+                    title: 'USD / INR Exchange Rate',
+                    x: 640,
+                    y: 120,
+                    w: 580,
+                    h: 440,
+                    data: [74.1, 75.8, 81.4, 83.2, 85.9],
+                    labels: ['2020', '2021', '2022', '2023', '2024'],
+                    yPrefix: '$',
+                    primaryColor: '#E68A00',
+                    secondaryColor: '#C62828',
+                    progress: p,
+                });
+                SB.drawSparkleField(ctx, { x: 80, y: 80, w: 520, h: 520 }, t, 8, '#E68A00');
+            }
+            ctx.restore();
+        }
+        """
+        res = render_canvas_animation(
+            panel_image_path=str(panel),
+            js_render_code=js_code,
+            duration_sec=1.5,
+            layers=extracted,
+            fps=24,
+            output_dir=str(tmp_path / "sb_out"),
+        )
+        assert res.status == "success", f"SB Chrome render failed: {res.error or res.js_error}"
+        assert res.backend == "canvas_2d"
+        assert res.frame_count == 36
+        assert res.video_path is not None and Path(res.video_path).is_file()
+
+        probe = _ffprobe_json(Path(res.video_path))
+        v_stream = next(s for s in probe["streams"] if s["codec_type"] == "video")
+        assert (v_stream["width"], v_stream["height"]) == (1280, 720)
+        assert v_stream["r_frame_rate"] == "24/1"
+        assert v_stream["pix_fmt"] == "yuv420p"
+
+        # 1. Verify t = 0 continuity against the completed raw panel (zero jump cut!)
+        raw_panel_bgr = cv2.imread(str(panel))
+        assert raw_panel_bgr is not None
+        first_frame, mid_frame = _read_video_first_and_mid_frames(Path(res.video_path))
+        t0_diff = float(np.mean(np.abs(first_frame.astype(np.float32) - raw_panel_bgr.astype(np.float32))))
+        assert t0_diff < 2.5, f"t=0 frame drifted from completed panel! mean_abs_diff={t0_diff}"
+
+        # 2. Verify rich non-zero animated motion across chart, arrow, particles, float & WebGL glow
+        motion_diff = float(np.mean(np.abs(mid_frame.astype(np.float32) - first_frame.astype(np.float32))))
+        assert motion_diff > 4.0, f"Expected rich SB.* chart/arrow motion, got mean_diff={motion_diff}"
+
+        # 3. Also verify SB.drawDataChart bar + balance modes & sway/orbit run cleanly without JS errors
+        js_extra_modes = """
+        function renderFrame(ctx, t, duration, assets, SB) {
+            const p = duration > 0 ? SB.clamp(t / duration, 0, 1) : 0;
+            if (assets.layers[0]) { SB.drawLayerSway(ctx, assets.layers[0], t, 5, 1.0); }
+            if (assets.layers[1]) { SB.drawLayerOrbit(ctx, assets.layers[1], t, 900, 360, 24, 14, 0.8); }
+            if (t > 0) {
+                SB.drawDataChart(ctx, {
+                    type: 'bar', title: 'Policy Rates', x: 80, y: 120, w: 500, h: 420,
+                    data: [2.5, 4.0, 5.25, 6.5], labels: ['EU', 'UK', 'US', 'IN'],
+                    ySuffix: '%', progress: p,
+                });
+                SB.drawDataChart(ctx, {
+                    type: 'balance', title: 'Supply vs Demand', x: 640, y: 120, w: 540, h: 420,
+                    leftValue: 45, rightValue: 72, leftLabel: 'Exports', rightLabel: 'Imports',
+                    progress: p,
+                });
+            }
+        }
+        """
+        extra_res = render_canvas_animation(
+            panel_image_path=str(panel),
+            js_render_code=js_extra_modes,
+            duration_sec=0.5,
+            layers=extracted,
+            fps=12,
+            output_dir=str(tmp_path / "sb_modes_out"),
+        )
+        assert extra_res.status == "success", f"SB bar/balance modes failed: {extra_res.js_error}"

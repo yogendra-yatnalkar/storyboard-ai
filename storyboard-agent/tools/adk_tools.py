@@ -38,7 +38,7 @@ from core.model_registry import get_model_registry
 from core.pricing_registry import PricingRegistry
 from core.run_context import get_current_config, get_current_run_context
 from tools import utils
-from tools.bgm_tool import generate_bgm_track, mix_bgm_with_narration
+from tools.bgm_tool import mix_bgm_with_narration, select_or_generate_bgm
 from tools.draw_animation import animate_panel_drawing
 from tools.grid_panel_tool import (
     evaluate_grid_quality as _evaluate_grid_quality_impl,
@@ -56,6 +56,7 @@ from tools.media_tools import (
 from tools.narration_refiner import generate_filler_narration, refine_narration_tool_fn
 from tools.reference_evaluator import select_scene_references as _select_scene_references_impl
 from tools.segmentation_tool import segment_panel
+from tools.sfx_library_tool import mix_studio_sound_design as _mix_studio_sound_design_impl
 from tools.text_overlay_tool import (
     apply_text_overlays,
     render_callout_overlay_rgba as _render_callout_overlay_rgba_impl,
@@ -1131,14 +1132,21 @@ def synthesize_tts_audio(
     language: str = "",
     voice: str = "",
     style_direction: str = "",
+    speaking_rate: Optional[float] = None,
     scene_number: Optional[int] = None,
     subscene_number: Optional[int] = None,
 ) -> str:
     """Synthesize narration audio via Gemini TTS propagating dynamic runtime target language."""
+    cfg = _resolve_cfg()
     agent_name = _resolve_agent_name(tool_context, "SceneProducerAgent")
     eff_lang = _resolve_language(tool_context, language)
     scene_id = _scene_tag(scene_number)
     subscene_id = _subscene_tag(scene_number, subscene_number)
+    eff_rate = (
+        float(speaking_rate)
+        if speaking_rate is not None
+        else float(getattr(cfg.tts, "speaking_rate", 0.88))
+    )
 
     with attribution_scope(scene_id=scene_id, subscene_id=subscene_id, agent_name=agent_name):
         res = _synthesize_tts_audio_impl(
@@ -1146,6 +1154,7 @@ def synthesize_tts_audio(
             voice=voice.strip() or None,
             language=eff_lang,
             style_direction=style_direction.strip() or None,
+            speaking_rate=eff_rate,
             output_dir=utils.get_work_dir(),
             scene_id=scene_id,
             subscene_id=subscene_id,
@@ -1250,27 +1259,51 @@ def generate_and_mix_bgm(
     mood: str = "",
     output_path: str = "",
     ducking_db: Optional[float] = None,
+    library_dir: str = "",
+    library_mode: str = "",
+    force_enable: bool = False,
 ) -> str:
-    """Optionally generate Lyria BGM (config-gated OFF by default) and duck underneath narration."""
+    """Reuse a matching BGM library track ($0) or generate Lyria BGM and duck underneath narration."""
     cfg = _resolve_cfg()
     agent_name = _resolve_agent_name(tool_context, "DirectorAgent")
-    if not cfg.bgm.enabled:
-        return _json_ok({"status": "SKIPPED", "video_path": video_path, "reason": "BGM disabled in config."})
+    if not cfg.bgm.enabled and not force_enable:
+        return _json_ok(
+            {
+                "status": "SKIPPED",
+                "source": "disabled",
+                "video_path": video_path,
+                "reason": "BGM disabled in config.",
+            }
+        )
+
+    mood_prefix = f"{mood.strip()}: " if mood and mood.strip() else ""
+    combined_prompt = f"{mood_prefix}{(prompt or '').strip()}".strip()
+    eff_lib_dir = library_dir.strip() or str(getattr(cfg.bgm, "music_library_dir", "assets/bgm_library"))
+    eff_lib_mode = library_mode.strip() or str(getattr(cfg.bgm, "library_mode", "reuse_or_generate"))
 
     with attribution_scope(agent_name=agent_name):
-        bgm_path = generate_bgm_track(
-            prompt=prompt,
-            mood=mood.strip() or None,
+        selection = select_or_generate_bgm(
+            mood_prompt=combined_prompt,
             output_dir=utils.get_work_dir(),
+            library_dir=eff_lib_dir,
+            library_mode=eff_lib_mode,
+            force_enable=force_enable,
             agent_name=agent_name,
         )
-        if not bgm_path:
-            return _json_ok({"status": "SKIPPED", "video_path": video_path, "reason": "BGM track not generated."})
+        if not selection.audio_path:
+            return _json_ok(
+                {
+                    "status": "SKIPPED",
+                    "source": selection.source,
+                    "video_path": video_path,
+                    "reason": selection.reasoning or "BGM track not selected or generated.",
+                }
+            )
 
         eff_duck = ducking_db if ducking_db is not None else cfg.bgm.duck_volume_db
         mixed = mix_bgm_with_narration(
             video_path=video_path,
-            bgm_path=bgm_path,
+            bgm_path=selection.audio_path,
             output_path=output_path.strip() or None,
             ducking_db=eff_duck,
         )
@@ -1278,8 +1311,106 @@ def generate_and_mix_bgm(
     return _json_ok(
         {
             "status": "SUCCESS" if mixed else "FAILED",
-            "bgm_path": bgm_path,
+            "source": selection.source,
+            "track_id": selection.track_id,
+            "reasoning": selection.reasoning,
+            "bgm_path": selection.audio_path,
             "video_path": mixed or video_path,
+        }
+    )
+
+
+def compose_procedural_music(
+    tool_context: Context,
+    duration_sec: float,
+    chapter_moods_json: str = "[]",
+    title: str = "",
+    output_path: str = "",
+    save_to_library: bool = True,
+) -> str:
+    """Compose & render a chapter-reactive ``$0.00`` procedural studio WAV soundtrack."""
+    from agents.music_composer import compose_procedural_soundtrack_for_plan  # pylint: disable=import-outside-toplevel
+
+    state = _safe_state(tool_context)
+    cfg = _resolve_cfg()
+    agent_name = _resolve_agent_name(tool_context, "MusicComposerAgent")
+    raw_moods = [str(m) for m in _parse_json_list(chapter_moods_json) if m]
+    if raw_moods:
+        scenes_for_music = [
+            {"part_number": idx + 1, "music_mood": mood} for idx, mood in enumerate(raw_moods)
+        ]
+    else:
+        scenes_for_music = list(
+            state.get("storyboard_script")
+            or (state.get("production_plan") or {}).get("scenes")
+            or []
+        )
+    eff_title = title.strip() or str(state.get("story_topic") or "documentary")
+
+    with attribution_scope(agent_name=agent_name):
+        res = compose_procedural_soundtrack_for_plan(
+            scenes=scenes_for_music,
+            duration_sec=float(duration_sec),
+            output_path=output_path.strip() or None,
+            title=eff_title,
+            save_to_library=save_to_library,
+            use_llm=False,
+            config=cfg,
+        )
+    if res.audio_path:
+        state["procedural_music_path"] = res.audio_path
+    return res.model_dump_json()
+
+
+def apply_studio_sound_design(
+    tool_context: Context,
+    video_path: str,
+    draw_windows_json: str = "[]",
+    transition_times_json: str = "[]",
+    callout_times_json: str = "[]",
+    chapter_times_json: str = "[]",
+    enable_ambient_bed: Optional[bool] = None,
+    music_bed_path: str = "",
+    music_bed_volume_db: Optional[float] = None,
+    output_path: str = "",
+) -> str:
+    """Mix $0.00 procedural studio sound design (marker, whoosh, callout pop, swell, music/ambient bed)."""
+    cfg = _resolve_cfg()
+    agent_name = _resolve_agent_name(tool_context, "SceneProducerAgent")
+    if not bool(getattr(cfg.audio, "enable_sfx_library", True)):
+        return _json_ok({"status": "SKIPPED", "video_path": video_path, "reason": "SFX library disabled."})
+
+    raw_windows = _parse_json_list(draw_windows_json)
+    draw_windows = [
+        (float(w[0]), float(w[1])) for w in raw_windows if isinstance(w, (list, tuple)) and len(w) >= 2
+    ]
+    transition_times = [float(x) for x in _parse_json_list(transition_times_json)]
+    callout_times = [float(x) for x in _parse_json_list(callout_times_json)]
+    chapter_times = [float(x) for x in _parse_json_list(chapter_times_json)]
+
+    with attribution_scope(agent_name=agent_name):
+        mixed = _mix_studio_sound_design_impl(
+            video_path=video_path,
+            draw_windows=draw_windows or None,
+            transition_times=transition_times or None,
+            callout_times=callout_times or None,
+            chapter_times=chapter_times or None,
+            enable_ambient_bed=enable_ambient_bed,
+            music_bed_path=music_bed_path.strip() or None,
+            music_bed_volume_db=music_bed_volume_db,
+            output_path=output_path.strip() or None,
+            library_dir=getattr(cfg.audio, "sfx_library_dir", None),
+            config=cfg,
+        )
+
+    return _json_ok(
+        {
+            "status": "SUCCESS" if mixed else "FAILED",
+            "video_path": mixed or video_path,
+            "draw_windows_count": len(draw_windows),
+            "transition_times_count": len(transition_times),
+            "callout_times_count": len(callout_times),
+            "chapter_times_count": len(chapter_times),
         }
     )
 
@@ -1723,6 +1854,8 @@ def get_shared_adk_tools() -> Dict[str, Any]:
         "slice_user_audio": slice_user_audio,
         "transcribe_audio_track": transcribe_audio_track,
         "generate_and_mix_bgm": generate_and_mix_bgm,
+        "compose_procedural_music": compose_procedural_music,
+        "apply_studio_sound_design": apply_studio_sound_design,
         "generate_intro_outro_bumpers": generate_intro_outro_bumpers,
         "refine_or_expand_narration": refine_or_expand_narration,
         "merge_av_clip": merge_av_clip,
@@ -1736,8 +1869,10 @@ def get_shared_adk_tools() -> Dict[str, Any]:
 __all__ = [
     "animate_panel_liveliness",
     "animate_whiteboard_drawing",
+    "apply_studio_sound_design",
     "apply_vector_text_overlay",
     "burn_subtitles",
+    "compose_procedural_music",
     "concat_videos",
     "estimate_plan_cost",
     "estimate_plan_cost_dict",

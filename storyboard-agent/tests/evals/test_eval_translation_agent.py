@@ -101,7 +101,7 @@ def test_translation_reuses_transcript_zero_transcribe_calls_and_rerenders_svg(
     monkeypatch: Any,
 ) -> None:
     """EN -> Marathi translation reuses transcript.json (0 transcribe calls), clamps atempo, re-renders SVG."""
-    cfg = load_config()
+    cfg = load_config(overrides={"subtitles.translated_word_pop": False})
     run_dir = tmp_path / "run_to_translate"
     run_dir.mkdir()
     (run_dir / "work").mkdir()
@@ -300,7 +300,7 @@ def test_translation_falls_back_to_transcribe_only_for_external_video_without_tr
     monkeypatch: Any,
 ) -> None:
     """External video without transcript.json runs transcribe_audio exactly once."""
-    cfg = load_config()
+    cfg = load_config(overrides={"subtitles.translated_word_pop": False})
     ext_dir = tmp_path / "external_vid"
     ext_dir.mkdir()
     ext_mp4 = ext_dir / "external_lecture.mp4"

@@ -115,15 +115,41 @@ class _E2EFakeGenaiClient:
                                 "synopsis": "Revised opening with cobalt blue selective accents.",
                                 "execution_group": 1,
                                 "use_prev_scene_ref": False,
+                                "music_mood": "playful_anecdote",
                                 "selective_colors": ["cobalt blue", "warm gold"],
                                 "search_queries": ["Tipu Sultan portrait"],
                                 "subscenes": [
                                     {
-                                        "subscene_number": i,
-                                        "narration": f"Scene 1 beat {i} revised narration.",
-                                        "visual_description": f"Whiteboard cobalt rocket sketch 1.{i}.",
-                                    }
-                                    for i in range(1, 5)
+                                        "subscene_number": 1,
+                                        "speaker": "Host",
+                                        "voice_style": "warm playful cafe storyteller",
+                                        "narration": "Scene 1 beat 1 epic opening hook narration.",
+                                        "visual_description": (
+                                            "Epic dramatic explosion rocket launch opening over battlefield 1.1."
+                                        ),
+                                        "is_motion_candidate": True,
+                                    },
+                                    {
+                                        "subscene_number": 2,
+                                        "speaker": "CoHost",
+                                        "voice_style": "curious everyday friend",
+                                        "narration": "Scene 1 beat 2 range comparison bar chart.",
+                                        "visual_description": "Rocket range comparison bar chart and timeline 1.2.",
+                                    },
+                                    {
+                                        "subscene_number": 3,
+                                        "speaker": "Host",
+                                        "voice_style": "calm reassuring teacher",
+                                        "narration": "Scene 1 beat 3 iron tube blueprint.",
+                                        "visual_description": "Whiteboard cobalt iron tube blueprint 1.3.",
+                                    },
+                                    {
+                                        "subscene_number": 4,
+                                        "speaker": "CoHost",
+                                        "voice_style": "cheerful rhythmic rhyme",
+                                        "narration": "Scene 1 beat 4 quiet whiteboard diagram.",
+                                        "visual_description": "Quiet whiteboard rocket diagram 1.4.",
+                                    },
                                 ],
                             },
                             {
@@ -136,11 +162,28 @@ class _E2EFakeGenaiClient:
                                 "search_queries": ["Srirangapatna Fort"],
                                 "subscenes": [
                                     {
-                                        "subscene_number": i,
-                                        "narration": f"Scene 2 beat {i} legacy narration.",
-                                        "visual_description": f"Whiteboard rocket blueprint 2.{i}.",
-                                    }
-                                    for i in range(1, 5)
+                                        "subscene_number": 1,
+                                        "narration": "Scene 2 beat 1 legacy map.",
+                                        "visual_description": "World map tracing rocketry spread 2.1.",
+                                    },
+                                    {
+                                        "subscene_number": 2,
+                                        "narration": "Scene 2 beat 2 engineering table.",
+                                        "visual_description": "Engineering formula and blueprint 2.2.",
+                                    },
+                                    {
+                                        "subscene_number": 3,
+                                        "narration": "Scene 2 beat 3 archive study.",
+                                        "visual_description": "Quiet museum notebook sketch 2.3.",
+                                    },
+                                    {
+                                        "subscene_number": 4,
+                                        "narration": "Scene 2 beat 4 radiant finale space launch.",
+                                        "visual_description": (
+                                            "Radiant finale cosmic rocket launch soaring into galaxy 2.4."
+                                        ),
+                                        "is_motion_candidate": True,
+                                    },
                                 ],
                             },
                         ],
@@ -230,7 +273,11 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     fake_client = _E2EFakeGenaiClient()
     transcribe_calls = {"count": 0}
     single_pass_tts_calls = {"count": 0}
+    single_pass_tts_kwargs: List[Dict[str, Any]] = []
     foley_calls = {"count": 0}
+    scene_sfx_calls: List[Dict[str, Any]] = []
+    master_sfx_calls: List[Dict[str, Any]] = []
+    proc_music_calls: List[Dict[str, Any]] = []
     bgm_calls = {"count": 0}
     bgm_ducks: List[float] = []
     burn_word_pop_args: List[Dict[str, Any]] = []
@@ -239,10 +286,12 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     draw_styles_seen: List[str] = []
     draw_fps_seen: List[int] = []
     motion_calls = {"count": 0}
+    motion_resolutions_seen: List[str] = []
     frame0_extracts = {"count": 0}
     draw_end_durations: List[float] = []
     stitch_crossfades: List[float] = []
     liveliness_calls = {"count": 0}
+    liveliness_primary_flags: List[bool] = []
 
     monkeypatch.setattr("tools.utils.get_genai_client", lambda **_kw: fake_client)
 
@@ -297,10 +346,11 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
         vid = _write_bytes(Path(image_path).with_suffix(".draw.mp4"), b"draw_video_data")
         return SimpleNamespace(video_path=vid, duration_sec=5.5, mode="sam_segmented", error=None)
 
-    def _fake_single_pass_scene_tts(beats: Any, *, scene_id: str = "", **_kw: Any) -> Any:
+    def _fake_single_pass_scene_tts(beats: Any, *, scene_id: str = "", **kwargs: Any) -> Any:
         from tools.tts_tool import SceneNarrationResult
 
         single_pass_tts_calls["count"] += 1
+        single_pass_tts_kwargs.append({"scene_id": scene_id, **kwargs})
         scene_wav = _write_bytes(run_ctx.work_dir / f"scene_{scene_id}_full.wav", b"RIFF_SCENE")
         beat_wavs = [
             _write_bytes(run_ctx.work_dir / f"scene_{scene_id}_b{i}.wav", b"RIFF_BEAT")
@@ -329,6 +379,30 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
         foley_calls["count"] += 1
         return str(output_path or video_path)
 
+    def _fake_scene_studio_sfx(video_path: str, **kwargs: Any) -> str:
+        scene_sfx_calls.append({"video_path": video_path, **kwargs})
+        return str(kwargs.get("output_path") or video_path)
+
+    def _fake_proc_music(scenes: Any, duration_sec: float, output_path: Any = None, **kwargs: Any) -> Any:
+        from agents.music_composer import MusicCompositionResult
+
+        wav_path = _write_bytes(
+            Path(output_path or (run_ctx.work_dir / "proc_music.wav")),
+            b"RIFF_PROC_MUSIC",
+        )
+        proc_music_calls.append({"scenes": len(scenes), "duration_sec": duration_sec, **kwargs})
+        return MusicCompositionResult(
+            status="success",
+            audio_path=wav_path,
+            duration_sec=duration_sec,
+            sections_rendered=max(1, len(scenes)),
+            cost_usd=0.0,
+        )
+
+    def _fake_master_studio_sfx(video_path: str, **kwargs: Any) -> str:
+        master_sfx_calls.append({"video_path": video_path, **kwargs})
+        return str(kwargs.get("output_path") or video_path)
+
     def _fake_bgm_gen(**_kw: Any) -> str:
         bgm_calls["count"] += 1
         ledger = get_current_ledger()
@@ -352,8 +426,14 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
         frame0_extracts["count"] += 1
         return _write_png(run_ctx.work_dir / f"omni_frame0_{Path(video_path).stem}.png")
 
-    def _fake_motion(*_a: Any, subscene_id: str = "", **_kw: Any) -> VideoGenResult:
+    def _fake_motion(
+        *_a: Any,
+        subscene_id: str = "",
+        resolution: str = "360p",
+        **_kw: Any,
+    ) -> VideoGenResult:
         motion_calls["count"] += 1
+        motion_resolutions_seen.append(str(resolution))
         run_ctx.record_video_call_success(subscene_id)
         vid = _write_bytes(run_ctx.work_dir / f"omni_{subscene_id}.mp4", b"omni_video_data")
         omni_model = cfg.models.video_gen
@@ -362,7 +442,7 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
             ledger.record_video_generation(
                 model_id=omni_model,
                 duration_seconds=5.0,
-                resolution="360p",
+                resolution=str(resolution),
                 agent_name="SceneProducerAgent",
                 subscene_id=subscene_id,
             )
@@ -370,9 +450,9 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
             status="success",
             video_path=vid,
             model_id=omni_model,
-            requested_resolution="360p",
+            requested_resolution=str(resolution),
             output_resolution="720p",
-            upscaled_from_360p=True,
+            upscaled_from_360p=(str(resolution) == "360p"),
             duration_seconds=5.0,
             subscene_id=subscene_id,
         )
@@ -395,6 +475,7 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
         from agents.liveliness_agent import LivelinessResult
 
         liveliness_calls["count"] += 1
+        liveliness_primary_flags.append(bool(kwargs.get("is_primary_code_animator", False)))
         sub_id = kwargs.get("subscene_id") or f"sub_{liveliness_calls['count']}"
         vid = _write_bytes(run_ctx.work_dir / f"live_{sub_id}.mp4", b"liveliness_canvas_mp4")
         return LivelinessResult(
@@ -565,6 +646,7 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     monkeypatch.setattr("agents.scene_producer._synth_tts_impl", _fake_tts)
     monkeypatch.setattr("agents.scene_producer.concatenate_scene_videos_tool_fn", _fake_concat)
     monkeypatch.setattr("agents.scene_producer.mix_marker_foley", _fake_foley)
+    monkeypatch.setattr("agents.scene_producer.mix_studio_sound_design", _fake_scene_studio_sfx)
     monkeypatch.setattr(
         "agents.av_sync_agent.extract_video_final_frame",
         lambda *_a, **_kw: _write_png(run_ctx.work_dir / "handoff.png"),
@@ -576,6 +658,8 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     monkeypatch.setattr("agents.director_agent.concatenate_scene_videos_tool_fn", _fake_concat)
     monkeypatch.setattr("agents.director_agent.generate_bgm_track", _fake_bgm_gen)
     monkeypatch.setattr("agents.director_agent.mix_bgm_with_narration", _fake_bgm_mix)
+    monkeypatch.setattr("agents.director_agent.compose_procedural_soundtrack_for_plan", _fake_proc_music)
+    monkeypatch.setattr("agents.director_agent.mix_studio_sound_design", _fake_master_studio_sfx)
     monkeypatch.setattr("agents.director_agent.generate_intro_bumper", _fake_intro_bumper)
     monkeypatch.setattr("agents.director_agent.generate_outro_bumper", _fake_outro_bumper)
     monkeypatch.setattr("agents.director_agent.extract_video_audio_track", _fake_extract_audio)
@@ -700,12 +784,29 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     assert (run_dir / "sessions.db").is_file()
     assert not (run_dir / "work").exists(), "work/ directory must be safely purged after verified assembly!"
     assert transcribe_calls["count"] == 1
-    assert single_pass_tts_calls["count"] == 2  # RV3: 1 continuous TTS pass per scene
-    assert foley_calls["count"] == 2  # RV3: procedural dry-erase marker Foley per scene
+    assert single_pass_tts_calls["count"] == 2  # RV3/RV6: 1 continuous dual-voice TTS pass per scene
+    assert single_pass_tts_kwargs[0]["beat_speakers"] == ["Host", "CoHost", "Host", "CoHost"]
+    assert single_pass_tts_kwargs[0]["dual_voice_enabled"] is True
+    assert single_pass_tts_kwargs[0]["speaking_rate"] == 0.88
+    assert foley_calls["count"] == 0  # RV4+: superseded by unified mix_studio_sound_design
+    assert len(scene_sfx_calls) == 2  # RV4+: studio procedural SFX bus per scene (NO ambient bed yet)
+    assert all(
+        len(call["draw_windows"]) == 4
+        and len(call["transition_times"]) == 3
+        and call["enable_ambient_bed"] is False
+        for call in scene_sfx_calls
+    )
+    assert len(proc_music_calls) == 1  # RV6: $0.00 code-composed chapter-reactive soundtrack!
+    assert len(master_sfx_calls) == 1  # RV6: ducked procedural soundtrack + chapter swell on master!
+    assert master_sfx_calls[0]["enable_ambient_bed"] is True
+    assert master_sfx_calls[0]["enable_chapter_swell"] is True
+    assert master_sfx_calls[0]["music_bed_path"] is not None
+    assert master_sfx_calls[0]["music_bed_volume_db"] == -22.0
+    assert len(master_sfx_calls[0]["chapter_times"]) == 1
     assert draw_styles_seen == ["ink_stroke"] * 8  # RV3 continuous ink-stroke drawing
     assert draw_fps_seen == [24] * 8  # RV3 unified 24 fps
-    assert bgm_calls["count"] == 1  # RV3 Lyria 3.5 BGM enabled by default
-    assert bgm_ducks == [-22.0]
+    assert bgm_calls["count"] == 0  # RV4/RV6 default: Lyria BGM OFF ($0.00 procedural soundtrack!)
+    assert not bgm_ducks
     # Transition polish (#146): calm non-overlapping fadewhite with 0.35s sub-scene & 0.65s chapter pauses
     part_concats = [c for c in concat_calls_seen if c["output_filename"].startswith("part_")]
     master_concats = [c for c in concat_calls_seen if c["output_filename"] == "master_clean.mp4"]
@@ -736,11 +837,19 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
     created_manifest = load_manifest(run_dir / "manifest.json")
     assert created_manifest.config_snapshot.get("intro_duration_sec") == 2.5
     assert created_manifest.config_snapshot.get("outro_duration_sec") == 3.0
-    assert motion_calls["count"] == 8  # RV2 all_panels: 1x Omni motion on all 2x4 sub-scenes
-    assert frame0_extracts["count"] == 8  # RV2.5 pixel-exact Frame #0 extracted for all 8 sub-scenes
-    assert draw_end_durations == [0.0] * 8  # RV2.5 zero static tail frames into Omni Frame #0
-    assert stitch_crossfades == [0.0] * 8  # RV2.5 zero-seam direct concat
-    assert liveliness_calls["count"] == 8  # RV2 0-jump-cut liveliness covered remaining 3.0s on each sub-scene
+    # RV6 Hook-First Ultra-Lean Motion: 1/8 Opening Hook Omni Hero 720p (part_1_sub_1) + 7/8 primary SB.*!
+    assert motion_calls["count"] == 1
+    assert motion_resolutions_seen == ["720p"]
+    assert frame0_extracts["count"] == 1  # RV2.5 pixel-exact Frame #0 on the Opening Hook Hero clip
+    assert draw_end_durations.count(0.0) == 1
+    assert draw_end_durations.count(1.0) == 7
+    assert stitch_crossfades == [0.0]
+    assert liveliness_calls["count"] == 8  # 7 primary code_animation + 1 post-Omni continuation
+    assert liveliness_primary_flags.count(True) == 7
+    assert liveliness_primary_flags.count(False) == 1
+    motion_plan_state = final_state.get("motion_directive_plan") or {}
+    assert motion_plan_state.get("hero_count") == 1
+    assert motion_plan_state.get("code_count") == 7
     assert final_state["final_movie_path"] == str(run_dir / "master_subtitled_english.mp4")
 
     # Verify itemized cost_report.json ledger
@@ -779,6 +888,7 @@ def test_e2e_create_hitl_revise_approve_cleanup_and_translate_marathi(
         tr_res = translate_video(
             target_language="marathi",
             run_dir=str(run_dir),
+            word_pop=False,
             config=cfg,
             client=fake_client,
         )
@@ -1048,6 +1158,14 @@ def test_cli_resume_hydrates_unstarted_scenes_and_runs_master_assembly(
     monkeypatch.setattr("agents.director_agent.concatenate_scene_videos_tool_fn", _fake_concat)
     monkeypatch.setattr("agents.director_agent.generate_bgm_track", lambda **_kw: None)
     monkeypatch.setattr(
+        "agents.director_agent.compose_procedural_soundtrack_for_plan",
+        lambda *_a, **_kw: SimpleNamespace(status="skipped", audio_path=None),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.mix_studio_sound_design",
+        lambda video_path, output_path=None, **_kw: str(output_path or video_path),
+    )
+    monkeypatch.setattr(
         "agents.director_agent.generate_intro_bumper",
         lambda *_a, output_path=None, **_kw: _write_bytes(Path(output_path), b"resume_intro"),
     )
@@ -1079,3 +1197,206 @@ def test_cli_resume_hydrates_unstarted_scenes_and_runs_master_assembly(
     final_manifest = load_manifest(run_dir / "manifest.json")
     assert final_manifest.status == "completed"
     assert final_manifest.work_dir_cleaned is True
+
+
+def test_rv5_executive_recovery_pass_recovers_failed_scene_with_skip_web_refs(
+    tmp_path: Path,
+) -> None:
+    """RV5 resilience (#222): ExecutiveProducerAgent runs 1 automatic sequential recovery pass
+    with `skip_web_refs=True` on failed scenes and checkpoints the recovered scene to manifest.json.
+    """
+    from agents.executive_producer import execute_production_plan
+    from agents.scene_producer import SceneProductionResult
+
+    cfg = load_config(overrides={"execution.parallel_batch_size": 2})
+    run_dir = tmp_path / "rv5_exec_recovery"
+    run_ctx = create_run_context(run_id="rv5_rec_01", output_dir=run_dir, config=cfg)
+    run_ctx.ensure_dirs()
+
+    scenes = [
+        {
+            "part_number": idx,
+            "scene_id": f"part_{idx}",
+            "title": f"Chapter {idx}",
+            "synopsis": f"Synopsis {idx}",
+            "execution_group": 1 if idx <= 2 else 2,
+            "use_prev_scene_ref": False,
+            "subscenes": [
+                {"subscene_number": 1, "narration": f"Ch {idx} beat 1", "visual_description": f"V {idx}"}
+            ],
+        }
+        for idx in range(1, 4)
+    ]
+
+    attempts_seen: List[tuple[int, bool]] = []
+
+    def _flaky_runner(
+        scene_plan: Dict[str, Any],
+        *,
+        skip_web_refs: bool = False,
+        **_kw: Any,
+    ) -> SceneProductionResult:
+        p_num = int(scene_plan["part_number"])
+        attempts_seen.append((p_num, bool(skip_web_refs)))
+        if p_num == 2 and not skip_web_refs:
+            return SceneProductionResult(
+                part_number=2,
+                scene_id="part_2",
+                status="failed",
+                error="Simulated transient web-ref grid failure",
+            )
+        out_vid = Path(_write_bytes(run_dir / "work" / f"part_{p_num}_clean.mp4", b"clean_part"))
+        return SceneProductionResult(
+            part_number=p_num,
+            scene_id=f"part_{p_num}",
+            status="completed",
+            part_clean_video_path=str(out_vid),
+            duration_seconds=12.0,
+        )
+
+    with run_context_scope(run_ctx):
+        exec_res = execute_production_plan(
+            scenes=scenes,
+            output_dir=str(run_dir),
+            config=cfg,
+            scene_runner=_flaky_runner,
+        )
+
+    assert exec_res.status == "completed"
+    assert exec_res.missing_scene_numbers == []
+    assert len(exec_res.completed_part_videos) == 3
+    # Scene 2 failed once (skip_web_refs=False), then recovered sequentially with skip_web_refs=True!
+    assert (2, False) in attempts_seen
+    assert (2, True) in attempts_seen
+    manifest = load_manifest(run_dir / "manifest.json")
+    assert len(manifest.scenes) == 3
+    assert all(sc.status == "completed" for sc in manifest.scenes)
+
+
+def test_rv5_director_refuses_silent_partial_assembly_preserves_work_and_emits_resume_cmd(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """RV5 No Silent Incomplete Story (#222):
+    When planned_scenes (3) > completed parts (2) and allow_partial_assembly=False:
+    - Refuses to assemble an incomplete movie (no master_clean.mp4 written).
+    - Preserves work/ intact (work_dir_cleaned=False).
+    - Persists manifest.json with status='incomplete' + missing scene IDs + recovery command.
+    - Passing allow_partial_assembly=True explicitly allows assembly when requested.
+    """
+    from agents.director_agent import assemble_master_movie
+    from core.manifest import RunManifest, SceneManifestEntry, save_manifest
+
+    cfg = load_config(overrides={"execution.cleanup_work_dir": True})
+    run_dir = tmp_path / "rv5_incomplete_story"
+    work_dir = run_dir / "work"
+    work_dir.mkdir(parents=True)
+    part1 = _write_bytes(work_dir / "part_1_clean.mp4", b"part1")
+    part3 = _write_bytes(work_dir / "part_3_clean.mp4", b"part3")
+
+    planned_scenes = [
+        {"part_number": 1, "scene_id": "part_1", "title": "Ch 1", "subscenes": []},
+        {"part_number": 2, "scene_id": "part_2", "title": "Ch 2 Missing", "subscenes": []},
+        {"part_number": 3, "scene_id": "part_3", "title": "Ch 3", "subscenes": []},
+    ]
+    seed_manifest = RunManifest(
+        run_id="rv5_inc_01",
+        title="Three Chapter Documentary",
+        status="producing",
+        target_language="english",
+        total_scenes=3,
+        config_snapshot={"planned_scenes": planned_scenes},
+        scenes=[
+            SceneManifestEntry(scene_id="part_1", scene_number=1, status="completed", scene_video_path=part1),
+            SceneManifestEntry(scene_id="part_2", scene_number=2, status="failed", scene_video_path=None),
+            SceneManifestEntry(scene_id="part_3", scene_number=3, status="completed", scene_video_path=part3),
+        ],
+    )
+    save_manifest(seed_manifest, run_dir / "manifest.json")
+
+    run_ctx = create_run_context(run_id="rv5_inc_01", output_dir=run_dir, config=cfg)
+
+    with run_context_scope(run_ctx):
+        inc_res = assemble_master_movie(
+            out_dir=run_dir,
+            completed_part_videos=[part1, part3],
+            target_language="english",
+            topic="Three Chapter Documentary",
+            run_id="rv5_inc_01",
+            allow_partial_assembly=False,
+            config=cfg,
+        )
+
+    assert inc_res["status"] == "incomplete"
+    assert inc_res["planned_scene_count"] == 3
+    assert inc_res["completed_scene_count"] == 2
+    assert inc_res["missing_scene_numbers"] == [2]
+    assert inc_res["missing_scene_ids"] == ["part_2"]
+    assert inc_res["work_dir_cleaned"] is False
+    assert "main.py resume --run-dir" in inc_res["recovery_command"]
+    assert not (run_dir / "master_clean.mp4").exists(), "Must NOT silently create incomplete master_clean.mp4!"
+    assert work_dir.exists(), "Must preserve work/ when refusing incomplete assembly!"
+    assert (work_dir / "part_1_clean.mp4").is_file()
+
+    persisted_manifest = load_manifest(run_dir / "manifest.json")
+    assert persisted_manifest.status == "incomplete"
+    assert persisted_manifest.work_dir_cleaned is False
+    assert persisted_manifest.config_snapshot.get("missing_scene_ids") == ["part_2"]
+
+    # Explicit opt-in allow_partial_assembly=True proceeds cleanly
+    monkeypatch.setattr(
+        "agents.director_agent.concatenate_scene_videos_tool_fn",
+        lambda *_a, output_filename="master_clean.mp4", output_dir=None, **_kw: _write_bytes(
+            Path(output_dir or run_dir) / output_filename, b"partial_master"
+        ),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.compose_procedural_soundtrack_for_plan",
+        lambda *_a, **_kw: SimpleNamespace(status="skipped", audio_path=None),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.mix_studio_sound_design",
+        lambda video_path, output_path=None, **_kw: str(output_path or video_path),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.generate_intro_bumper",
+        lambda *_a, output_path=None, **_kw: _write_bytes(Path(output_path), b"intro"),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.generate_outro_bumper",
+        lambda *_a, output_path=None, **_kw: _write_bytes(Path(output_path), b"outro"),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.extract_video_audio_track",
+        lambda _v, wd: _write_bytes(Path(wd) / "a.wav", b"RIFF"),
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.transcribe_audio_tool_fn",
+        lambda **kw: (
+            save_transcript(
+                TranscriptDocument(run_id="rv5_inc_01", language="english", duration_seconds=20.0),
+                Path(kw["transcript_path"]),
+            ),
+            Path(kw["srt_path"]).write_text("1\n00:00:00,000 --> 00:00:10,000\nHi\n", encoding="utf-8"),
+            {"transcript_path": kw["transcript_path"], "srt_path": kw["srt_path"]},
+        )[2],
+    )
+    monkeypatch.setattr(
+        "agents.director_agent.burn_subtitles",
+        lambda *_a, output_path=None, **_kw: _write_bytes(Path(output_path), b"sub_mp4"),
+    )
+    monkeypatch.setattr("tools.utils.get_video_duration", lambda _p: 20.0)
+
+    with run_context_scope(run_ctx):
+        ok_res = assemble_master_movie(
+            out_dir=run_dir,
+            completed_part_videos=[part1, part3],
+            target_language="english",
+            topic="Three Chapter Documentary",
+            run_id="rv5_inc_01",
+            allow_partial_assembly=True,
+            config=cfg,
+        )
+
+    assert ok_res["status"] == "SUCCESS"
+    assert (run_dir / "master_clean.mp4").is_file()

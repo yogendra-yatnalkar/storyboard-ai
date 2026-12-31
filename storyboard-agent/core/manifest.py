@@ -27,6 +27,7 @@ RunStatus = Literal[
     "assembling",
     "translating",
     "completed",
+    "incomplete",
     "failed",
     "cancelled",
 ]
@@ -251,6 +252,7 @@ class RunArtifacts(BaseModel):
     manifest_path: Optional[str] = None
     transcript_path: Optional[str] = None
     cost_report_path: Optional[str] = None
+    svg_overlays_path: Optional[str] = None
     master_clean_video_path: Optional[str] = None
     master_subtitled_videos: Dict[str, str] = Field(default_factory=dict)
     subtitles_srt: Dict[str, str] = Field(default_factory=dict)

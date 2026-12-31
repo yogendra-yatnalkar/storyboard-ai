@@ -3,6 +3,7 @@
 from .adk_tools import (
     animate_panel_liveliness,
     animate_whiteboard_drawing,
+    apply_studio_sound_design,
     apply_vector_text_overlay,
     burn_subtitles,
     concat_videos,
@@ -52,6 +53,7 @@ from .narration_refiner import refine_narration_tool_fn
 from .reference_evaluator import fetch_multi_entity_references, reference_evaluator_tool_fn
 from .research_tool import research_tool_fn
 from .segmentation_tool import segmentation_tool_fn
+from .sfx_library_tool import ensure_sfx_library, get_sfx_path, mix_studio_sound_design
 from .story_planner_tool import story_planner_tool_fn
 from .text_overlay_tool import render_callout_overlay_rgba
 from .tts_tool import generate_tts_audio_tool_fn
@@ -60,6 +62,7 @@ __all__ = [
     # Shared ADK 2.11 tool registry
     "animate_panel_liveliness",
     "animate_whiteboard_drawing",
+    "apply_studio_sound_design",
     "apply_vector_text_overlay",
     "burn_subtitles",
     "concat_videos",
@@ -90,6 +93,7 @@ __all__ = [
     "composite_svg_overlay_on_video",
     "concatenate_scene_videos_tool_fn",
     "create_whiteboard_animation_tool_fn",
+    "ensure_sfx_library",
     "extract_folder_paths_from_text",
     "fetch_multi_entity_references",
     "generate_intro_bumper",
@@ -97,10 +101,12 @@ __all__ = [
     "generate_storyboard_grid_3x2",
     "generate_tts_audio_tool_fn",
     "generate_video_veo_tool_fn",
+    "get_sfx_path",
     "image_gen_tool_fn",
     "load_local_asset_fn",
     "load_local_asset_tool",
     "merge_audio_video_tool_fn",
+    "mix_studio_sound_design",
     "reference_evaluator_tool_fn",
     "refine_narration_tool_fn",
     "render_callout_overlay_rgba",

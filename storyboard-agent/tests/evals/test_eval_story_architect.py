@@ -572,14 +572,17 @@ def test_story_architect_revision_uses_high_thinking_punchy_beats_and_attributed
 
     assert revised.revision_number == 1
     assert len(plan_client.calls) == 2
-    # Turn 1 initial architecture stays xhigh + prompts punchy 16-24 word beats & dynamic 2x2 layout (4 panels)
+    # Turn 1 initial architecture stays xhigh + RV6 human storytelling & dynamic 2x2 layout (4 panels)
     turn1_thinking = str(plan_client.calls[0]["config"].thinking_config.thinking_level).lower()
     assert "xhigh" in turn1_thinking
     turn1_prompt = str(plan_client.calls[0]["contents"])
-    assert "16-24 words" in turn1_prompt
+    assert "24-34 conversational" in turn1_prompt
     assert "spoken-first" in turn1_prompt.lower()
     assert "contractions" in turn1_prompt.lower()
-    assert "warm, curious human storyteller" in turn1_prompt.lower()
+    assert "cafe friend" in turn1_prompt.lower()
+    assert "glued opening hook" in turn1_prompt.lower()
+    assert "host" in turn1_prompt.lower() and "cohost" in turn1_prompt.lower()
+    assert "music_mood" in turn1_prompt
     assert "4 sub-scenes" in turn1_prompt
     assert "2x2" in turn1_prompt
     # Incremental HITL revision uses high thinking (not xhigh)
@@ -685,3 +688,122 @@ def test_story_architect_rv3_color_bible_and_marathi_english_language_split(tmp_
     assert "Devanagari" in prompt_str
     assert "ZERO TEXT IN ARTWORK" in prompt_str
     assert "post-video" in prompt_str
+
+
+def test_story_architect_rv6_dual_voice_opening_hook_and_music_mood_schema(tmp_path: Path) -> None:
+    """RV6: Verify speaker/voice_style/speaking_pace/story_device & music_mood parsing + legacy export."""
+    cfg = load_config()
+    run_ctx = create_run_context(run_id="eval_sa_rv6", output_dir=tmp_path / "run_rv6", config=cfg)
+    run_ctx.ensure_dirs()
+
+    rv6_client = _CapturingFakeGenaiClient(
+        [
+            make_fake_genai_response(
+                json.dumps(
+                    {
+                        "title": "Why Your Coffee Costs More Abroad",
+                        "scenes": [
+                            {
+                                "part_number": 1,
+                                "title": "The Cafe Receipt Mystery",
+                                "synopsis": "Playful cafe opener introducing exchange rates with zero jargon.",
+                                "music_mood": "playful_anecdote",
+                                "subscenes": [
+                                    {
+                                        "subscene_number": 1,
+                                        "speaker": "Host",
+                                        "voice_style": "warm, playful, unhurried cafe storyteller",
+                                        "speaking_pace": "normal",
+                                        "story_device": "hook",
+                                        "narration": (
+                                            "Picture grabbing a sunny espresso in Rome <short pause> "
+                                            "and blinking twice at your phone alert."
+                                        ),
+                                        "visual_description": (
+                                            "Bustling sunlit cafe terrace with gesturing friend "
+                                            "and steaming espresso"
+                                        ),
+                                        "is_motion_candidate": True,
+                                        "motion_prompt": "Lively cafe hand gestures as espresso steam swirls upward",
+                                    },
+                                    {
+                                        "subscene_number": 2,
+                                        "speaker": "CoHost",
+                                        "voice_style": "curious, slightly baffled friend, slower relaxed pace",
+                                        "speaking_pace": "slow",
+                                        "story_device": "eli5_question",
+                                        "narration": (
+                                            "Wait a second <chuckle> why did the exact same cup "
+                                            "suddenly cost more rupees today?"
+                                        ),
+                                        "visual_description": (
+                                            "Curious friend holding receipt beside glowing coin scale"
+                                        ),
+                                    },
+                                    {
+                                        "subscene_number": 3,
+                                        "speaker": "Host",
+                                        "voice_style": "calm, slow, crystal-clear reassuring teacher",
+                                        "speaking_pace": "slow",
+                                        "story_device": "explainer",
+                                        "narration": (
+                                            "Think of money like concert tickets <breath> when "
+                                            "everyone wants one ticket, its price climbs."
+                                        ),
+                                        "visual_description": "Simple concert ticket booth analogy with smiling crowd",
+                                    },
+                                    {
+                                        "subscene_number": 4,
+                                        "speaker": "CoHost",
+                                        "voice_style": "cheerful, rhythmic, playful poetic rhyme",
+                                        "speaking_pace": "normal",
+                                        "story_device": "poem",
+                                        "narration": (
+                                            "More buyers rush in, the price stands tall; "
+                                            "fewer folks knock, and the numbers fall!"
+                                        ),
+                                        "visual_description": "Playful rhyming seesaw bouncing coins smoothly",
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                )
+            )
+        ]
+    )
+
+    with run_context_scope(run_ctx):
+        plan = build_story_architect_plan(
+            user_prompt="Explain how exchange rates work like talking to a friend at a cafe.",
+            num_parts=1,
+            config=cfg,
+            client=rv6_client,
+        )
+
+    assert plan.scenes[0].music_mood == "playful_anecdote"
+    subs = plan.scenes[0].subscenes
+    assert [s.speaker for s in subs] == ["Host", "CoHost", "Host", "CoHost"]
+    assert subs[0].is_motion_candidate is True
+    assert subs[0].story_device == "hook"
+    assert subs[1].speaking_pace == "slow"
+    assert subs[3].story_device == "poem"
+    assert "playful" in subs[0].voice_style.lower()
+
+    legacy = plan.to_legacy_screenplay()
+    assert legacy[0]["music_mood"] == "playful_anecdote"
+    assert [s["speaker"] for s in legacy[0]["subscenes"]] == ["Host", "CoHost", "Host", "CoHost"]
+    assert legacy[0]["subscenes"][3]["story_device"] == "poem"
+
+    # Also verify offline deterministic fallback sets Scene 1 Panel 1 opening hook + Host/CoHost dialogue
+    with run_context_scope(run_ctx):
+        det = build_story_architect_plan(
+            user_prompt="How rainbows form after rain",
+            num_parts=1,
+            config=cfg,
+            client=None,
+        )
+    assert det.scenes[0].subscenes[0].is_motion_candidate is True
+    assert det.scenes[0].subscenes[0].speaker == "Host"
+    assert det.scenes[0].subscenes[1].speaker == "CoHost"
+    assert det.scenes[0].music_mood == "playful_anecdote"

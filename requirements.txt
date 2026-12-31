@@ -1,22 +1,36 @@
-# Core Storyboard AI Pipeline Requirements
-google-genai
-google-adk
-python-dotenv
-opencv-python
-numpy
-Pillow
-PyMuPDF
-requests
-ddgs
-fastapi
-uvicorn
-sse-starlette
-python-multipart
-pydantic
-pyyaml
-aiosqlite
-python-docx
-playwright
-httpx
-pytest
-pytest-asyncio
+# Storyboard AI v2 (RV7) — Verified Python Dependencies
+# Core Google GenAI, ADK 2.11, Cloud Run Auth & Local Stdio MCP Server
+google-genai>=2.31.0
+google-adk>=2.11.0
+google-auth>=2.35.0
+mcp>=1.25.0
+
+# Config, Environment & Persistence
+pydantic>=2.10.0
+PyYAML>=6.0.2
+python-dotenv>=1.0.1
+aiosqlite>=0.20.0
+
+# Computer Vision, Pure-NumPy Audio DSP, Document & Vector Rendering
+numpy>=2.0.0
+opencv-python>=4.10.0
+Pillow>=11.0.0
+PyMuPDF>=1.24.0
+python-docx>=1.1.2
+playwright>=1.50.0
+
+# Web Reference Search & HTTP Clients
+ddgs>=9.0.0
+requests>=2.32.0
+httpx>=0.27.0
+
+# Web Studio FastAPI Backend & SSE Streaming
+fastapi>=0.115.0
+uvicorn>=0.32.0
+sse-starlette>=2.2.0
+python-multipart>=0.0.20
+
+# Testing & Code Quality (10.00/10 pylint)
+pytest>=8.3.0
+pytest-asyncio>=0.24.0
+pylint>=2.17.0

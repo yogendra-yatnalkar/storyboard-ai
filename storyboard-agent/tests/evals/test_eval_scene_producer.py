@@ -68,6 +68,7 @@ def test_scene_producer_qa_retry_selective_svg_hand_draw_first_motion_cap_and_cl
             "video_gen.max_calls_per_subscene": 1,
             "tts.single_pass_scene_narration": False,
             "audio.enable_marker_foley": False,
+            "audio.enable_sfx_library": False,
             "image_gen.svg_overlay_stage": "pre_video",
             "image_gen.zero_text_in_image_gen": False,
         }
@@ -525,8 +526,10 @@ def test_scene_producer_rv2_all_panels_scope_audio_first_and_motion_handoff(
     """
     cfg = load_config(
         overrides={
+            "video_gen.scope": "all_panels",
             "tts.single_pass_scene_narration": False,
             "audio.enable_marker_foley": False,
+            "audio.enable_sfx_library": False,
         }
     )
     assert cfg.image_gen.grid_layout == "2x2"
@@ -714,8 +717,10 @@ def test_scene_producer_omni_error_falls_back_gracefully_to_panel_drawing(
     """When Omni returns status='error' in Frame #0 mode, fall back cleanly to drawing panel directly."""
     cfg = load_config(
         overrides={
+            "video_gen.scope": "all_panels",
             "tts.single_pass_scene_narration": False,
             "audio.enable_marker_foley": False,
+            "audio.enable_sfx_library": False,
         }
     )
     run_dir = tmp_path / "rv2_omni_fallback"
@@ -835,7 +840,13 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
     from tools.text_overlay_tool import OverlayLayerResult
     from tools.tts_tool import SceneNarrationResult
 
-    cfg = load_config()
+    cfg = load_config(
+        overrides={
+            "video_gen.scope": "all_panels",
+            "audio.enable_sfx_library": False,
+            "image_gen.defer_svg_to_master": False,
+        }
+    )
     assert cfg.execution.fps == 24
     assert cfg.draw.style == "ink_stroke"
     assert cfg.tts.single_pass_scene_narration is True
@@ -1148,3 +1159,419 @@ def test_scene_producer_rv3_single_pass_tts_proactive_svg_ink_stroke_color_bible
     assert captured["foley_windows"][2] == (22.7, 28.7)
     assert captured["foley_windows"][3] == (34.05, 40.05)
     assert captured["foley_db"] == -24.0
+
+
+def test_scene_producer_rv4_agent_selective_hero_720p_code_animation_and_studio_sfx(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """RV4/RV6 default config eval:
+    - scope='agent_selective' + max_omni_ratio=0.12 + guarantee_opening_hook_omni=True guarantees
+      Panel 1 (opening hook) gets omni_hero (720p) while Panels 2-4 (incl. exchange-rate chart)
+      route to primary SB.* code_animation.
+    - Dual-voice per-beat beat_speakers, beat_styles, dual_voice_enabled=True, speaking_rate=0.88
+      flow cleanly to synthesize_scene_narration_and_align.
+    - audio.enable_sfx_library=True calls mix_studio_sound_design with draw_windows,
+      transition_times, callout_times, enable_ambient_bed=False, enable_chapter_swell=False.
+    """
+    from tools.text_overlay_tool import OverlayLayerResult
+    from tools.tts_tool import SceneNarrationResult
+
+    cfg = load_config()
+    assert cfg.video_gen.scope == "agent_selective"
+    assert cfg.video_gen.hero_resolution == "720p"
+    assert cfg.video_gen.max_omni_ratio == 0.12
+    assert cfg.video_gen.guarantee_opening_hook_omni is True
+    assert cfg.tts.dual_voice_enabled is True
+    assert cfg.tts.speaking_rate == 0.88
+    assert cfg.audio.enable_sfx_library is True
+    assert cfg.bgm.enabled is False
+    assert cfg.bgm.procedural_music_enabled is True
+
+    run_dir = tmp_path / "rv4_scene"
+    run_ctx = create_run_context(run_id="eval_rv4_scene", output_dir=run_dir, config=cfg)
+    run_ctx.ensure_dirs()
+
+    omni_calls: List[Dict[str, Any]] = []
+    sync_calls: List[Dict[str, Any]] = []
+    sfx_calls: List[Dict[str, Any]] = []
+    tts_kwargs_seen: List[Dict[str, Any]] = []
+
+    monkeypatch.setattr(
+        "agents.scene_producer._select_refs_impl",
+        lambda **_kw: {"selected_paths": [], "count": 0, "details": []},
+    )
+    monkeypatch.setattr(
+        "agents.scene_producer._gen_grid_impl",
+        lambda **_kw: _write_png(run_dir / "work" / "rv4_grid.png"),
+    )
+    monkeypatch.setattr(
+        "agents.scene_producer._slice_grid_impl",
+        lambda **_kw: [_write_png(run_dir / "work" / f"rv4_p{idx}.png") for idx in range(1, 5)],
+    )
+    monkeypatch.setattr(
+        "agents.scene_producer._eval_grid_impl",
+        lambda **_kw: GridQualityReport(
+            passed=True,
+            expected_panel_count=4,
+            detected_panel_count=4,
+            overall_score=9,
+            panel_assessments=[
+                PanelQualityAssessment(panel_number=1, text_quality_score=10, needs_svg_overlay=False),
+                PanelQualityAssessment(
+                    panel_number=2,
+                    text_quality_score=10,
+                    needs_svg_overlay=False,
+                    suggested_callout={"text": "1 USD = ₹84", "style": "badge", "color": "#E68A00"},
+                ),
+                PanelQualityAssessment(panel_number=3, text_quality_score=10, needs_svg_overlay=False),
+                PanelQualityAssessment(panel_number=4, text_quality_score=10, needs_svg_overlay=False),
+            ],
+        ),
+    )
+
+    def _fake_single_pass_tts(beats: Any, **kwargs: Any) -> SceneNarrationResult:
+        del beats
+        tts_kwargs_seen.append(dict(kwargs))
+        scene_wav = run_dir / "work" / "rv4_scene.wav"
+        scene_wav.write_bytes(b"RIFF")
+        beat_wavs = []
+        for idx in range(1, 5):
+            beat_wav = run_dir / "work" / f"rv4_b{idx}.wav"
+            beat_wav.write_bytes(b"RIFF")
+            beat_wavs.append(str(beat_wav))
+        return SceneNarrationResult(
+            scene_audio_path=str(scene_wav),
+            total_duration_sec=44.0,
+            beat_timings=[(0.0, 11.0), (11.0, 22.0), (22.0, 33.0), (33.0, 44.0)],
+            beat_audio_paths=beat_wavs,
+            language="english",
+            mastered=True,
+        )
+
+    def _fake_motion(*_a: Any, subscene_id: str = "", resolution: str = "360p", **_kw: Any) -> VideoGenResult:
+        omni_calls.append({"subscene_id": subscene_id, "resolution": resolution})
+        run_ctx.record_video_call_success(subscene_id)
+        vid = run_dir / "work" / f"omni_{subscene_id}.mp4"
+        vid.write_bytes(b"omni_720p")
+        return VideoGenResult(
+            status="success",
+            video_path=str(vid),
+            model_id="gemini-omni-1.2-flash",
+            requested_resolution=resolution,
+            output_resolution="720p",
+            upscaled_from_360p=(resolution == "360p"),
+            duration_seconds=5.0,
+            subscene_id=subscene_id,
+        )
+
+    def _fake_draw(image_path: str, *, target_duration_sec: float = 5.5, **_kw: Any) -> Any:
+        vid = Path(image_path).with_suffix(".draw.mp4")
+        vid.write_bytes(b"draw")
+        return SimpleNamespace(video_path=str(vid), duration_sec=float(target_duration_sec), mode="sam_segmented")
+
+    def _fake_sync(
+        visual_video_path: str = "",
+        audio_path: str = "",
+        narration: str = "",
+        *,
+        subscene_id: str = "",
+        motion_applied: bool = False,
+        is_primary_code_animator: bool = False,
+        visual_description: str = "",
+        **_kw: Any,
+    ) -> AVSyncDecision:
+        del visual_video_path
+        sync_calls.append(
+            {
+                "subscene_id": subscene_id,
+                "motion_applied": motion_applied,
+                "is_primary_code_animator": is_primary_code_animator,
+                "visual_description": visual_description,
+            }
+        )
+        out = run_dir / "work" / f"sync_{subscene_id}.mp4"
+        out.write_bytes(b"synced")
+        return AVSyncDecision(
+            action="liveliness_canvas",
+            audio_duration_sec=11.0,
+            visual_duration_sec=11.0,
+            delta_sec=0.0,
+            merged_video_path=str(out),
+            final_audio_path=audio_path,
+            final_narration=narration,
+            liveliness_applied=True,
+        )
+
+    def _fake_render_rgba(callouts: Any, **_kw: Any) -> OverlayLayerResult:
+        rgba = _write_png(run_dir / "work" / "rv4_ov.png")
+        meta = run_dir / "work" / "rv4_ov.json"
+        meta.write_text("{}", encoding="utf-8")
+        return OverlayLayerResult(
+            rgba_png_path=rgba,
+            metadata_path=str(meta),
+            svg_path=str(run_dir / "work" / "rv4_ov.svg"),
+            width=1280,
+            height=720,
+            callout_count=len(callouts),
+            callouts=list(callouts),
+            language="english",
+            supersample=2,
+        )
+
+    def _fake_composite(video_path: str, overlay_rgba_png: str = "", **_kw: Any) -> str:
+        del overlay_rgba_png
+        out = Path(video_path).with_name("comp_" + Path(video_path).name)
+        out.write_bytes(b"comp")
+        return str(out)
+
+    def _fake_concat(
+        scene_video_paths: List[str],
+        output_filename: str,
+        output_dir: Any = None,
+        **_kw: Any,
+    ) -> str:
+        del scene_video_paths
+        out = Path(output_dir or (run_dir / "work")) / output_filename
+        out.write_bytes(b"part_clean")
+        return str(out)
+
+    def _fake_studio_sfx(video_path: str, **kwargs: Any) -> str:
+        sfx_calls.append({"video_path": video_path, **kwargs})
+        return str(kwargs.get("output_path") or video_path)
+
+    monkeypatch.setattr("agents.scene_producer.synthesize_scene_narration_and_align", _fake_single_pass_tts)
+    monkeypatch.setattr("agents.scene_producer.generate_subscene_motion_video", _fake_motion)
+    monkeypatch.setattr(
+        "agents.scene_producer.extract_video_first_frame",
+        lambda vp, **_kw: _write_png(run_dir / "work" / f"f0_{Path(vp).stem}.png"),
+    )
+    monkeypatch.setattr(
+        "agents.scene_producer.segment_panel",
+        lambda **_kw: SimpleNamespace(status="SUCCESS", json_path=str(run_dir / "work" / "s.json"), groups=["a"]),
+    )
+    def _fake_stitch(_draw: str = "", motion_video_path: str = "", **_kw: Any) -> str:
+        del _draw
+        out = Path(motion_video_path).with_name("st_" + Path(motion_video_path).name)
+        out.write_bytes(b"stitched")
+        return str(out)
+
+    monkeypatch.setattr("agents.scene_producer.animate_panel_drawing", _fake_draw)
+    monkeypatch.setattr("agents.scene_producer.stitch_hand_draw_and_motion", _fake_stitch)
+    monkeypatch.setattr("agents.scene_producer.sync_subscene_av", _fake_sync)
+    monkeypatch.setattr("agents.scene_producer.render_callout_overlay_rgba", _fake_render_rgba)
+    monkeypatch.setattr("agents.scene_producer.composite_svg_overlay_on_video", _fake_composite)
+    monkeypatch.setattr("agents.scene_producer.concatenate_scene_videos_tool_fn", _fake_concat)
+    monkeypatch.setattr("agents.scene_producer.mix_studio_sound_design", _fake_studio_sfx)
+    monkeypatch.setattr("tools.utils.get_video_duration", lambda _p: 11.0)
+    monkeypatch.setattr("tools.utils.get_audio_duration", lambda _p: 11.0)
+
+    scene_plan = {
+        "part_number": 1,
+        "scene_id": "part_1",
+        "title": "Rupee vs Dollar",
+        "subscenes": [
+            {
+                "subscene_number": 1,
+                "speaker": "Host",
+                "voice_style": "warm playful cafe storyteller",
+                "narration": "Picture grabbing a sunny cafe coffee abroad and blinking at your phone alert.",
+                "visual_description": "Epic dramatic bustling cafe & trading floor opening with gesturing friends",
+                "is_motion_candidate": True,
+            },
+            {
+                "subscene_number": 2,
+                "speaker": "CoHost",
+                "voice_style": "curious friend asking ELI5 question",
+                "narration": "Look at the exchange rate line chart from 1990 to 2026.",
+                "visual_description": "USD vs INR exchange rate line chart with timeline",
+                "is_motion_candidate": True,  # Chart MUST stay code_animation!
+            },
+            {
+                "subscene_number": 3,
+                "speaker": "Host",
+                "voice_style": "calm slow reassuring teacher",
+                "narration": "Inflation shifts the balance scale steadily over time.",
+                "visual_description": "Clean balance scale infographic comparing purchasing power",
+            },
+            {
+                "subscene_number": 4,
+                "speaker": "CoHost",
+                "voice_style": "cheerful rhythmic poetic rhyme",
+                "narration": "More buyers rush in and the numbers climb tall.",
+                "visual_description": "Clean whiteboard takeaway desk and notebook sketch",
+            },
+        ],
+    }
+
+    with run_context_scope(run_ctx):
+        res = produce_scene(scene_plan=scene_plan, config=cfg, keep_intermediates=True)
+
+    assert res.status == "completed"
+    # RV6 Dual-Voice & per-beat modulation forwarded cleanly to single-pass TTS!
+    assert len(tts_kwargs_seen) == 1
+    assert tts_kwargs_seen[0]["beat_speakers"] == ["Host", "CoHost", "Host", "CoHost"]
+    assert tts_kwargs_seen[0]["dual_voice_enabled"] is True
+    assert tts_kwargs_seen[0]["secondary_voice"] == "Puck"
+    assert tts_kwargs_seen[0]["speaking_rate"] == 0.88
+    assert "playful" in tts_kwargs_seen[0]["beat_styles"][0]
+
+    # RV6 Hook-First: Panel 1 gets guaranteed 1x Omni Hero (720p); Panels 2-4 = code_animation!
+    assert omni_calls == [{"subscene_id": "part_1_sub_1", "resolution": "720p"}]
+    assert [sub.motion_tier for sub in res.subscenes] == [
+        "omni_hero",
+        "code_animation",
+        "code_animation",
+        "code_animation",
+    ]
+    assert [sub.motion_resolution for sub in res.subscenes] == ["720p", None, None, None]
+    assert [sc["is_primary_code_animator"] for sc in sync_calls] == [False, True, True, True]
+
+    # Studio Sound Design SFX bus mixed draw_windows (4), transition_times (3), callout_times (1), NO ambient bed!
+    assert res.studio_sfx_applied is True
+    assert len(sfx_calls) == 1
+    assert len(sfx_calls[0]["draw_windows"]) == 4
+    assert len(sfx_calls[0]["transition_times"]) == 3
+    assert len(sfx_calls[0]["callout_times"]) == 1
+    assert sfx_calls[0]["enable_ambient_bed"] is False
+    assert sfx_calls[0]["enable_chapter_swell"] is False
+    assert sfx_calls[0]["enable_marker_foley"] is True
+    assert sfx_calls[0]["enable_whoosh"] is True
+    assert sfx_calls[0]["enable_callout_pop"] is True
+
+
+def test_scene_producer_rv5_auto_drops_web_refs_on_grid_failure_and_supports_skip_web_refs(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """RV5 resilience (#222):
+    1. When Attempt 1 fails to generate a valid grid with external web references,
+       Attempt 2 automatically drops external refs (`reference_image_paths=None`),
+       succeeds cleanly, and sets `references_dropped_on_retry=True`.
+    2. `produce_scene(..., skip_web_refs=True)` skips external web ref search cleanly.
+    """
+    cfg = load_config(
+        overrides={
+            "video_gen.enabled": False,
+            "tts.single_pass_scene_narration": False,
+            "audio.enable_marker_foley": False,
+            "audio.enable_sfx_library": False,
+        }
+    )
+    run_dir = tmp_path / "rv5_ref_drop"
+    run_ctx = create_run_context(run_id="eval_rv5_ref_drop", output_dir=run_dir, config=cfg)
+    run_ctx.ensure_dirs()
+
+    select_refs_calls = {"count": 0}
+    gen_ref_counts: List[int] = []
+
+    def _fake_select_refs(**_kw: Any) -> Dict[str, Any]:
+        select_refs_calls["count"] += 1
+        bad_refs = [_write_png(run_dir / "work" / f"web_ref_{idx}.png") for idx in range(1, 3)]
+        return {"selected_paths": bad_refs, "count": len(bad_refs), "details": []}
+
+    def _fake_gen_grid(**kwargs: Any) -> Any:
+        refs_in = list(kwargs.get("reference_image_paths") or [])
+        gen_ref_counts.append(len(refs_in))
+        if refs_in:
+            # Simulate Nano Banana 3 rejecting corrupt/unsupported web reference on Attempt 1
+            raise ValueError("Unsupported external web reference format")
+        return _write_png(run_dir / "work" / "rv5_clean_grid.png")
+
+    def _fake_slice(**_kw: Any) -> List[str]:
+        return [_write_png(run_dir / "work" / f"rv5_panel_{idx}.png") for idx in range(1, 5)]
+
+    def _fake_eval(**_kw: Any) -> GridQualityReport:
+        return GridQualityReport(passed=True, expected_panel_count=4, detected_panel_count=4, overall_score=9)
+
+    def _fake_tts(text: str, *, subscene_id: str = "", **_kw: Any) -> Dict[str, Any]:
+        del text
+        wav = run_dir / "work" / f"tts_{subscene_id}.wav"
+        wav.write_bytes(b"RIFF")
+        return {"audio_path": str(wav), "duration_seconds": 6.0}
+
+    def _fake_draw(image_path: str, **_kw: Any) -> Any:
+        vid = Path(image_path).with_suffix(".draw.mp4")
+        vid.write_bytes(b"draw")
+        return SimpleNamespace(video_path=str(vid), duration_sec=6.0, mode="single_pass")
+
+    def _fake_sync(
+        visual_video_path: str = "",
+        audio_path: str = "",
+        narration: str = "",
+        **_kw: Any,
+    ) -> AVSyncDecision:
+        return AVSyncDecision(
+            action="pass_tpad",
+            audio_duration_sec=6.0,
+            visual_duration_sec=6.0,
+            delta_sec=0.0,
+            merged_video_path=visual_video_path,
+            final_audio_path=audio_path,
+            final_narration=narration,
+        )
+
+    def _fake_concat(
+        scene_video_paths: List[str],
+        output_filename: str,
+        output_dir: Any = None,
+        **_kw: Any,
+    ) -> str:
+        del scene_video_paths
+        out = Path(output_dir or (run_dir / "work")) / output_filename
+        out.write_bytes(b"part_clean")
+        return str(out)
+
+    monkeypatch.setattr("agents.scene_producer._select_refs_impl", _fake_select_refs)
+    monkeypatch.setattr("agents.scene_producer._gen_grid_impl", _fake_gen_grid)
+    monkeypatch.setattr("agents.scene_producer._slice_grid_impl", _fake_slice)
+    monkeypatch.setattr("agents.scene_producer._eval_grid_impl", _fake_eval)
+    monkeypatch.setattr(
+        "agents.scene_producer.segment_panel",
+        lambda **_kw: SimpleNamespace(status="SKIPPED", json_path=None, groups=[]),
+    )
+    monkeypatch.setattr("agents.scene_producer._synth_tts_impl", _fake_tts)
+    monkeypatch.setattr("agents.scene_producer.animate_panel_drawing", _fake_draw)
+    monkeypatch.setattr("agents.scene_producer.sync_subscene_av", _fake_sync)
+    monkeypatch.setattr("agents.scene_producer.concatenate_scene_videos_tool_fn", _fake_concat)
+    monkeypatch.setattr("tools.utils.get_video_duration", lambda _p: 24.0)
+    monkeypatch.setattr("tools.utils.get_audio_duration", lambda _p: 6.0)
+
+    scene_plan = {
+        "part_number": 2,
+        "scene_id": "part_2",
+        "title": "Bretton Woods",
+        "search_queries": ["Bretton Woods 1944"],
+        "subscenes": [
+            {"subscene_number": i, "narration": f"Beat {i}.", "visual_description": f"Sketch {i}"}
+            for i in range(1, 5)
+        ],
+    }
+
+    # Case 1: Ref-backed Attempt 1 fails -> Attempt 2 drops refs automatically & succeeds!
+    with run_context_scope(run_ctx):
+        res_retry = produce_scene(scene_plan=scene_plan, config=cfg, keep_intermediates=True)
+
+    assert res_retry.status == "completed"
+    assert res_retry.grid_attempts == 2
+    assert res_retry.references_dropped_on_retry is True
+    assert res_retry.references_used == []
+    assert gen_ref_counts == [2, 0]
+    assert select_refs_calls["count"] == 1
+
+    # Case 2: skip_web_refs=True skips web ref selection completely and passes 0 refs on Attempt 1!
+    gen_ref_counts.clear()
+    with run_context_scope(run_ctx):
+        res_skip = produce_scene(
+            scene_plan=scene_plan,
+            skip_web_refs=True,
+            config=cfg,
+            keep_intermediates=True,
+        )
+
+    assert res_skip.status == "completed"
+    assert res_skip.grid_attempts == 1
+    assert res_skip.references_dropped_on_retry is False
+    assert res_skip.references_used == []
+    assert gen_ref_counts == [0]
+    assert select_refs_calls["count"] == 1  # Still 1; not called again when skip_web_refs=True!

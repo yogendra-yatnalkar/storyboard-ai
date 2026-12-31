@@ -39,6 +39,7 @@ image_gen:
   proactive_svg_callouts: true
   zero_text_in_image_gen: true      # Strict zero raster text in Nano Banana; keep pure visual art
   svg_overlay_stage: post_video     # Supported: "post_video" (razor-sharp native 720p after Omni) or "pre_video"
+  defer_svg_to_master: true         # Keep master_clean.mp4 100% callout-free; composite overlays/<lang>/ at master assembly
   style_preset: whiteboard_selective_color
   whiteboard_outline_style: >-
     Clean minimalist whiteboard marker drawing on pure white background,
@@ -49,37 +50,59 @@ video_gen:
   enabled: true
   provider: gemini_omni     # Supported: "gemini_omni", "veo"
   resolution: 360p          # Supported: "360p" or "720p"
+  hero_resolution: 720p     # Native 720p resolution for hero climax clips (MotionDirectorAgent)
+  action_resolution: 360p   # 360p (+ Lanczos 720p upsample) for secondary action clips
   upscale_to_720p: true     # Local FFmpeg 720p whiteboard upsampling when resolution == "360p"
   max_calls_per_subscene: 1 # Hard ceiling enforced in config & runtime (<= 1)
-  scope: all_panels         # "all_panels" (default: every sub-scene <=1 call), "climax", "last_panel", "random_50", "none"
+  max_omni_ratio: 0.12      # Ultra-lean selective Omni (<= 12% of sub-scenes; 88%+ Neon Liveliness)
+  max_hero_clips_per_video: 2
+  max_action_clips_per_video: 2
+  guarantee_opening_hook_omni: true  # Always allocate #1 720p omni_hero slot to Scene 1 opening hook
+  scope: agent_selective    # "agent_selective" (default), "all_panels", "climax", "last_panel", "random_50", "none"
   mode: after_drawing       # "after_drawing", "video_only", "drawing_only"
   duration_seconds: 5       # Configurable (e.g. 5 or 8); serialized as "5s"/"8s" for gemini-omni-1.2-flash
   use_motion_first_frame_for_drawing: true  # Compute motion first, draw Frame #0 -> 0-seam handoff into motion
 
 liveliness:
   enabled: true
-  model: gemini-4-neon
+  model: gemini-4-neon      # Upgraded to Neon medium for crisp SB.* code animations (other subagents stay Helium)
   thinking_level: medium
   backend: canvas_2d        # Supported: "canvas_2d" (Playwright HTML5 Canvas 2D), "python_layered"
+  use_motion_primitives_library: true  # Inject window.SB Motion Graphics Toolkit into sandbox
   max_static_hold_sec: 1.5  # Never freeze longer than 1.5s; animate remaining audio gap cleanly
   fps: 24                   # Unified 24 fps pipeline across draw, motion, liveliness, and master
   max_codegen_retries: 2
   max_canvas_duration_sec: 12.0
 
 bgm:
-  enabled: true
+  enabled: false            # Default OFF (Lyria stays opt-in; $0.00 code-composed soundtrack replaces it)
   duck_volume_db: -22.0
+  library_mode: reuse_or_generate    # "reuse_or_generate" | "library_only" | "always_generate" (BACKLOG-05)
+  procedural_music_enabled: true     # $0.00 pure-NumPy organic musical soundtrack ducked under narration
+  procedural_music_volume_db: -22.0
+  music_library_dir: assets/bgm_library
 
 tts:
+  dual_voice_enabled: true  # Natural Host + CoHost multi-speaker dialogue when script_editable=True
   voice: Sulafat
-  target_wpm: 115
-  speaking_rate: 1.0
+  secondary_voice: Puck
+  primary_speaker: Host
+  secondary_speaker: CoHost
+  target_wpm: 112
+  speaking_rate: 0.88       # Calm, relaxed, unhurried documentary cadence
   single_pass_scene_narration: true
 
 audio:
   enable_mastering: true
   enable_marker_foley: true
   marker_foley_volume_db: -24.0
+  enable_sfx_library: true
+  sfx_library_dir: assets/sfx_library
+  enable_ambient_bed: true
+  ambient_bed_volume_db: -28.0
+  enable_transition_whoosh: true
+  enable_callout_pop: true
+  enable_chapter_swell: true
 
 draw:
   style: ink_stroke         # Supported: "ink_stroke" (continuous pen contours) or "tile_sweep"
@@ -87,6 +110,7 @@ draw:
 subtitles:
   word_pop_enabled: true    # 3-5 whole-word ASS highlight chunks (HarfBuzz complex shaping safe)
   words_per_chunk: 4
+  translated_word_pop: true # Run 1 transcribe pass on translated_audio_<lang>.wav for color-pop word highlights
 
 intro_outro:
   enabled: true

@@ -17,7 +17,7 @@
         <div class="logo-badge">SB</div>
         <div>
           <h1>Storyboard AI Studio</h1>
-          <div class="tagline">Google ADK 2.11 Multi-Agent Showrunner &bull; Gemini 4 Neon / Helium &bull; Nano Banana 3 &bull; SAM 3</div>
+          <div class="tagline">ADK 2.11 Multi-Agent Showrunner &bull; Gemini 4 Neon / Helium &bull; Motion Primitives &bull; Procedural Studio SFX</div>
         </div>
       </div>
       <div class="header-status">
@@ -64,50 +64,129 @@
         <!-- Studio Control & Production Prompt Card -->
         <div class="card" id="production-card">
           <div class="card-title">
-            <span>🎬 Storyboard Production Prompt</span>
-            <span class="badge badge-idle" id="config-pill">720p Full-Bleed 16:9 &bull; 2x2 Grid &bull; Video ON (360p) &bull; Canvas 2D ON</span>
+            <span>🎬 Storyboard Production Studio</span>
+            <span class="badge badge-idle" id="config-pill">1280x720 | Grid: 2x2 | Selective Hook-First (720p/360p, &le;12%) | Dual-Voice ON | Code Music ON</span>
           </div>
 
           <div class="prompt-group">
             <label for="prompt-input">Video Topic, Source Script, or Multilingual Instructions</label>
-            <textarea id="prompt-input" class="prompt-input" placeholder="e.g. The Fall of Ahmednagar (1707)... (Language defaults to English; specify any target language directly in your prompt, e.g., 'Produce in Hindi' or 'Narrate in Marathi')"></textarea>
+            <textarea id="prompt-input" class="prompt-input" placeholder="e.g. How Currency Exchange Rates Work: From Bretton Woods to Modern FX Markets... (Language defaults to English; specify any target language directly in your prompt, e.g., 'Produce in Hindi' or 'Narrate in Marathi')"></textarea>
             <div class="prompt-hint">
               🌐 Language defaults to <strong>English</strong> and is dynamically inferred from your instructions — no hardcoded language config needed.
             </div>
             <div class="prompt-chips">
+              <span class="chip" data-prompt="How Currency Exchange Rates Work: Supply, Demand, Interest Rates, and Central Banks Explained Visually">Currency Exchange Rates</span>
               <span class="chip" data-prompt="The Mughal Collapse (1707-1720): Death of Aurangzeb and fratricidal war between Azam Shah and Bahadur Shah I">Mughal Collapse 1707</span>
               <span class="chip" data-prompt="Apollo 11: The Tense Descent to the Lunar Surface and Eagle Landing (July 1969)">Apollo 11 Moon Landing</span>
               <span class="chip" data-prompt="The Secret Engineering of the Roman Colosseum and Under-Arena Hypogeum">Roman Colosseum</span>
-              <span class="chip" data-prompt="Deep Sea Bioluminescence: How creatures survive the Mariana Trench abyssal zone">Deep Sea Creatures</span>
             </div>
           </div>
 
-          <!-- Multi-File Upload & Local Asset Folder -->
-          <div class="ingestion-row">
-            <div class="upload-box">
-              <label for="asset-file-input" class="field-label">📎 Attach Media &amp; Docs (Audio, PDF, DOCX, Images, Video)</label>
-              <div class="upload-controls">
+          <!-- Dual Asset Input: Primary Drag-and-Drop Multi-File Upload + Secondary Local Folder Scan -->
+          <div class="asset-input-panel" id="asset-input-panel">
+            <div class="asset-source-tabs" role="tablist" aria-label="Asset input source">
+              <button type="button" id="asset-tab-upload" class="asset-tab-btn active" data-asset-tab="upload" role="tab" aria-selected="true">
+                ⬆️ Upload Files <span id="upload-count-badge" class="tab-badge">0</span>
+              </button>
+              <button type="button" id="asset-tab-folder" class="asset-tab-btn" data-asset-tab="folder" role="tab" aria-selected="false">
+                📁 Local Folder — Localhost <span id="folder-count-badge" class="tab-badge">0</span>
+              </button>
+            </div>
+
+            <!-- Tab 1 (Default): Drag-and-Drop Multi-File Upload -->
+            <div id="asset-pane-upload" class="asset-pane">
+              <div id="upload-dropzone" class="upload-dropzone" tabindex="0">
                 <input type="file" id="asset-file-input" multiple accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,.pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.mkv" style="display: none;">
-                <button type="button" id="btn-choose-files" class="btn-secondary">⬆️ Upload Files</button>
+                <div class="dropzone-icon">📎</div>
+                <div class="dropzone-text">
+                  <strong>Drag &amp; drop media or documents here</strong>
+                  <span>Images (PNG/JPG/WEBP), PDF, DOCX, Audio (MP3/WAV), Text (TXT/MD), Video (MP4)</span>
+                </div>
+                <button type="button" id="btn-choose-files" class="btn-secondary">Browse Files</button>
+              </div>
+              <div id="upload-progress-wrap" class="upload-progress-wrap" style="display: none;">
+                <div id="upload-progress-bar" class="upload-progress-bar"></div>
+              </div>
+              <div class="upload-meta-row">
                 <span id="upload-status-text" class="upload-status">No files attached</span>
+                <button type="button" id="btn-clear-uploads" class="link-btn" style="display: none;">Clear all</button>
               </div>
               <div id="uploaded-files-list" class="uploaded-files-chips"></div>
             </div>
 
-            <div class="folder-box">
-              <label for="input-folder-path" class="field-label">📁 Local Asset Folder Path (Optional)</label>
-              <input type="text" id="input-folder-path" class="text-input" placeholder="e.g. D:\projects\story-assets">
+            <!-- Tab 2 (Secondary): Local Folder Path + Instant Scan Preview -->
+            <div id="asset-pane-folder" class="asset-pane" style="display: none;">
+              <label for="input-folder-path" class="field-label">Local Directory Path (Localhost Studio Mode)</label>
+              <div class="folder-scan-row">
+                <input type="text" id="input-folder-path" class="text-input" placeholder="e.g. D:\projects\story-assets">
+                <button type="button" id="btn-scan-folder" class="btn-secondary">🔍 Scan Folder</button>
+              </div>
+              <div id="folder-scan-status" class="upload-status" style="margin-top: 0.4rem;">
+                Scan a local folder to preview discovered images, PDFs, DOCX, audio, and video assets before starting.
+              </div>
+              <div id="folder-scan-preview" class="folder-scan-preview" style="display: none;"></div>
             </div>
           </div>
 
-          <!-- Pipeline Configuration Overrides UI -->
+          <!-- Auto-Detected Execution Harness Selector (STRICTLY HIDDEN unless Antigravity AGY is live) -->
+          <div id="harness-selector-row" class="harness-selector-panel" style="display: none;">
+            <div class="harness-selector-header">
+              <span>⚡ Execution Harness</span>
+              <span id="agy-harness-badge" class="badge badge-completed">Antigravity Detected</span>
+            </div>
+            <div class="harness-options" role="radiogroup" aria-label="Execution harness">
+              <label class="harness-option active" id="harness-opt-adk" for="harness-radio-adk">
+                <input type="radio" id="harness-radio-adk" name="execution-harness" value="adk" checked>
+                <div class="harness-option-body">
+                  <strong>Standalone ADK</strong>
+                  <span>Runs Gemini 4 Neon/Helium directly via GEMINI_API_KEY</span>
+                </div>
+              </label>
+              <label class="harness-option" id="harness-opt-agy" for="harness-radio-agy">
+                <input type="radio" id="harness-radio-agy" name="execution-harness" value="agy">
+                <div class="harness-option-body">
+                  <strong>Antigravity AGY ($0 LLM)</strong>
+                  <span>Launches native Antigravity session with storyboard-studio plugin (~50–75% cheaper)</span>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <!-- Full RV6 Creator Controls Panel -->
           <div class="config-overrides-panel" id="config-overrides-panel">
             <div class="overrides-header">
-              <span>⚙️ Pipeline Configuration Overrides</span>
-              <span class="overrides-note">Per-run overrides (defaults loaded from config)</span>
+              <span>⚙️ RV6 Studio Creator Controls (Hook-First &bull; Dual-Voice &bull; $0 Code Music)</span>
+              <span id="sfx-library-badge" class="badge badge-idle">🔊 Procedural SFX: Checking...</span>
             </div>
-            <div class="overrides-grid">
-              <div class="resolution-group" id="grid-layout-wrapper">
+
+            <!-- Row 1: Motion Strategy, Resolutions, Grid Layout, Budget Cap -->
+            <div class="rv4-select-grid">
+              <div class="control-cell">
+                <label for="override-video-scope" class="mini-label">Motion Strategy</label>
+                <select id="override-video-scope" class="select-mini">
+                  <option value="agent_selective" selected>Hook-First Selective (&le;12%)</option>
+                  <option value="all_panels">All Panels</option>
+                  <option value="none">Code Animation Only</option>
+                </select>
+              </div>
+
+              <div class="control-cell">
+                <label for="override-hero-res" class="mini-label">Hero Resolution</label>
+                <select id="override-hero-res" class="select-mini">
+                  <option value="720p" selected>720p Native</option>
+                  <option value="360p">360p &rarr; 720p</option>
+                </select>
+              </div>
+
+              <div class="control-cell" id="video-resolution-wrapper">
+                <label for="override-video-res" class="mini-label">Action Resolution</label>
+                <select id="override-video-res" class="select-mini">
+                  <option value="360p" selected>360p &rarr; 720p Upsample</option>
+                  <option value="720p">720p Native</option>
+                </select>
+              </div>
+
+              <div class="control-cell" id="grid-layout-wrapper">
                 <label for="override-grid-layout" class="mini-label">Grid Layout</label>
                 <select id="override-grid-layout" class="select-mini">
                   <option value="2x2" selected>2x2 Full-Bleed 16:9</option>
@@ -116,22 +195,42 @@
                 </select>
               </div>
 
+              <div class="control-cell">
+                <label for="override-max-budget" class="mini-label">Max Budget (USD)</label>
+                <input type="number" id="override-max-budget" class="select-mini budget-input" min="0.25" max="500" step="0.25" value="8.00">
+              </div>
+            </div>
+
+            <!-- Row 2: Pipeline Toggles -->
+            <div class="overrides-grid rv4-toggles-grid">
               <label class="toggle-item" for="override-video-gen">
                 <input type="checkbox" id="override-video-gen" checked>
                 <span>AI Video Motion</span>
               </label>
 
-              <div class="resolution-group" id="video-resolution-wrapper">
-                <label for="override-video-res" class="mini-label">Motion Res</label>
-                <select id="override-video-res" class="select-mini">
-                  <option value="360p" selected>360p → 720p Upsample</option>
-                  <option value="720p">720p Native</option>
-                </select>
-              </div>
-
               <label class="toggle-item" for="override-liveliness">
                 <input type="checkbox" id="override-liveliness" checked>
-                <span>Liveliness Canvas 2D</span>
+                <span>Code Liveliness (Canvas 2D + SVG + WebGL)</span>
+              </label>
+
+              <label class="toggle-item" for="override-dual-voice">
+                <input type="checkbox" id="override-dual-voice" checked>
+                <span>Dual-Voice Dialogue (Host + CoHost)</span>
+              </label>
+
+              <label class="toggle-item" for="override-procedural-music">
+                <input type="checkbox" id="override-procedural-music" checked>
+                <span>Code-Composed Musical Soundtrack ($0)</span>
+              </label>
+
+              <label class="toggle-item" for="override-sfx-ambient">
+                <input type="checkbox" id="override-sfx-ambient" checked>
+                <span>Studio Procedural SFX &amp; Ambient Bed</span>
+              </label>
+
+              <label class="toggle-item" for="override-intro-outro">
+                <input type="checkbox" id="override-intro-outro" checked>
+                <span>Intro / Outro</span>
               </label>
 
               <label class="toggle-item" for="override-sam">
@@ -160,7 +259,7 @@
               </select>
             </div>
             <div style="display: flex; align-items: flex-end; padding-bottom: 0.3rem;">
-              <span class="badge badge-idle" style="padding: 0.45rem 0.85rem; font-size: 0.8rem; border-color: rgba(56, 189, 248, 0.25);">
+              <span class="badge badge-idle" style="padding: 0.45rem 0.85rem; font-size: 0.78rem; border-color: rgba(56, 189, 248, 0.25);">
                 ✨ Episodic Parts: Auto (Decided by Story Architect)
               </span>
             </div>
@@ -180,6 +279,7 @@
             <span>Output Folder: </span><span id="meta-folder-name" class="meta-folder">-</span>
           </div>
           <div style="display: flex; gap: 0.5rem; align-items: center;">
+            <span id="meta-agy-conv" class="badge badge-planning" style="display: none;">AGY Session</span>
             <span id="meta-asset-count" class="badge badge-idle">0 Assets</span>
             <button type="button" id="btn-meta-cost" class="btn-secondary" style="padding: 0.25rem 0.6rem; font-size: 0.75rem;">
               💰 Itemized Cost
@@ -200,7 +300,7 @@
             The Story Architect has prepared your storyboard plan. Answer any clarifying questions, inspect the local vs. web asset plan, request revisions, or approve to begin production.
           </p>
 
-          <!-- Clarifying Questions (Dynamically revealed when Story Architect asks questions) -->
+          <!-- Clarifying Questions -->
           <div id="clarifying-questions-section" class="hitl-subpanel" style="display: none;">
             <div class="hitl-subpanel-title">❓ Clarifying Questions from Story Architect</div>
             <div id="clarifying-questions-list" class="questions-list"></div>
@@ -225,14 +325,12 @@
           </div>
 
           <!-- Structured Screenplay Overview -->
-          <div id="screenplay-container" class="screenplay-overview">
-            <!-- Dynamically populated Part Cards -->
-          </div>
+          <div id="screenplay-container" class="screenplay-overview"></div>
 
           <!-- Multi-Turn Revision Box -->
           <div class="hitl-revision-box">
             <label for="hitl-revision-input" class="field-label">✏️ Multi-Turn Revision Feedback (Optional — iterate before approving)</label>
-            <textarea id="hitl-revision-input" class="prompt-input" style="min-height: 64px;" placeholder="e.g. Make Part 2 more dramatic, add a map diagram to Scene 1.3, or shorten narration pacing..."></textarea>
+            <textarea id="hitl-revision-input" class="prompt-input" style="min-height: 64px;" placeholder="e.g. Make Part 2 more dramatic, add a data chart to Scene 1.3, or tighten pacing..."></textarea>
             <div class="hitl-revision-actions">
               <button type="button" id="btn-request-revision" class="btn-revise">
                 🔄 Request Revision
@@ -264,7 +362,7 @@
             <span id="parts-overall-badge" class="badge badge-idle">0 / 0 Parts Done</span>
           </div>
           <div style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 1rem;">
-            Live intermediate outputs (3x2 comic grids, sliced panels, working scene clips, and part masters) verified from state and disk upon completion of each Part.
+            Live intermediate outputs (full-bleed grids, sliced panels, working scene clips, and part masters) verified from state and disk upon completion of each Part.
           </div>
           <div id="parts-cards-container" class="parts-grid-container"></div>
         </div>
@@ -319,7 +417,7 @@
               <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 1rem; max-width: 800px; margin-left: auto; margin-right: auto; gap: 0.75rem; flex-wrap: wrap;">
                 <div>
                   <h3 id="master-title" style="font-size: 1.1rem; color: var(--text-main);">Final Movie Master</h3>
-                  <div id="master-meta" style="font-size: 0.8rem; color: var(--accent-cyan);">Duration: - | Resolution: 1280x720 25fps</div>
+                  <div id="master-meta" style="font-size: 0.8rem; color: var(--accent-cyan);">Duration: - | Resolution: 1280x720 24fps</div>
                 </div>
                 <div style="display: flex; gap: 0.5rem;">
                   <button type="button" id="btn-translate-current" class="btn-secondary">🌐 Translate This Video</button>
@@ -375,7 +473,7 @@
                 <div style="display: flex; gap: 1rem; align-items: flex-end;">
                   <div style="flex: 1;">
                     <label for="translate-voice-input" class="field-label">TTS Voice (Optional)</label>
-                    <input type="text" id="translate-voice-input" class="text-input" placeholder="Auto / Aoede / Kore">
+                    <input type="text" id="translate-voice-input" class="text-input" placeholder="Auto / Sulafat / Aoede">
                   </div>
                   <label class="toggle-item" for="translate-burn-subtitles" style="margin-bottom: 0.45rem;">
                     <input type="checkbox" id="translate-burn-subtitles" checked>
@@ -409,10 +507,10 @@
             </div>
           </div>
 
-          <!-- Tab 5: Comic Grids & Slices -->
+          <!-- Tab 5: Grids & Panels -->
           <div id="tab-grids_panels" class="tab-pane" style="display: none;">
             <div id="grids-panels-grid" class="gallery-grid">
-              <div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No 3x2 comic grids or panel slices generated yet.</div>
+              <div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: var(--text-dim);">No storyboard grids or panel slices generated yet.</div>
             </div>
           </div>
 
@@ -452,7 +550,7 @@
           <div id="terminal-logs" class="terminal-logs">
             <div class="log-line">
               <span class="log-time">[System]</span>
-              <span class="log-text">Storyboard AI Studio v2 initialized. Ready for new production run.</span>
+              <span class="log-text">Storyboard AI Studio RV6 initialized. Ready for new production run.</span>
             </div>
           </div>
         </div>

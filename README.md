@@ -1,190 +1,210 @@
-# Storyboard AI
+# Storyboard AI Studio v2 (RV7)
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Google ADK 2.11.0](https://img.shields.io/badge/Google%20ADK-2.11.0-orange.svg)](https://github.com/google/adk)
 [![Google GenAI SDK](https://img.shields.io/badge/google--genai-2.31.0-green.svg)](https://github.com/googleapis/python-genai)
+[![Antigravity Plugin v1.2.0](https://img.shields.io/badge/Antigravity%20Plugin-storyboard--studio%20v1.2.0-10b981.svg)](plugins/storyboard-studio/plugin.json)
 
-An enterprise-grade **Multi-Agent Video Studio** built on the **Google Agent Development Kit (`google.adk` 2.11.0)** that transforms any topic or verbatim script into a fully animated, narrated, and subtitled historical documentary movie.
+A **Dual-Harness Multi-Agent Whiteboard Documentary & Explainer Studio** that transforms any topic, PDF/DOCX brief, photo folder, verbatim script, or audio voiceover into a full-bleed `1280×720 @ 24fps` animated, dual-voice narrated, organically scored, and multilingual subtitled video — running either **Standalone via Google ADK 2.11** or **Natively inside Antigravity (`$0.00` LLM spend)** with one shared media core.
 
 ---
 
-## Architecture: Google ADK 2.0 Graph Workflow & Multi-Agent Studio
-
-Storyboard AI is structured as a native **Google ADK 2.0 Graph Workflow (`google.adk.Workflow`)** orchestrating specialized episodic nodes and tools without monolithic procedural shortcuts:
+## Dual-Harness Architecture (Zero Code Duplication)
 
 ```mermaid
-graph TD
-    Start([START]) --> PlanNode["Node 1: Story Planning Node<br/>(Google Search Grounding + Screenwriter)"]
-    PlanNode --> ReviewNode["Node 2: HITL Review Gate<br/>(Presents breakdown + RequestInput)"]
-    ReviewNode -->|Human Approval| LoopNode["Node 3: Director Parts Loop Node<br/>(Sequentially dispatches Part 1..N)"]
-    
-    subgraph PartWorkflow [Episodic Part Production Node (Dispatched per Part)]
-        LoopNode --> RefTool["1. Reference Portrait Search<br/>(DDGS + Wikipedia Commons)"]
-        RefTool --> GridGen["2. Dynamic 3x2 Comic Grid Artist<br/>(Gemini 3.1 Flash Image + Theme Context)"]
-        GridGen --> CVSlice["3. CV 16:9 720p Panel Slicer"]
-        CVSlice --> SubLoop["4. Sequential 6-Panel Loop<br/>(SAM 3 + Whiteboard + Veo + Calibrated TTS)"]
-        SubLoop --> PartConcat["5. Part Master Assembly<br/>(part_i_master.mp4 + Storage Cleanup)"]
+flowchart TD
+    subgraph SharedCore ["Shared Media & Governance Core (Single Source of Truth)"]
+        CORE["storyboard-agent/core/<br/>Config • PricingRegistry • RunCostLedger • Manifest • Ingestion • 21-Tool MediaGateway"]
+        TOOLS["storyboard-agent/tools/<br/>2x2 Grid/Slicer • SAM 3 • Ink-Stroke Draw • Omni • Canvas SB.* • Deferred SVG • Dual-Voice TTS • Pure-NumPy Music • Studio SFX • HarfBuzz Word-Pop"]
     end
-    
-    PartConcat -->|Context returns to Director Loop| LoopNode
-    LoopNode -->|All Parts Finished| AssemblyNode["Node 4: Master Movie Assembly Node<br/>(Concatenates Part videos into Final Movie)"]
-    AssemblyNode --> MasterVideo([Master Movie MP4<br/>output/YYYY-MM-DD-HH-MM-SS-title/])
+
+    subgraph Harness1 ["Harness 1: Standalone ADK (CLI / Web / Cloud Run)"]
+        ADK["main.py • agents/ (Director, StoryArchitect, MotionDirector, SceneProducer, LivelinessAgent, MusicComposer, TranslationAgent)"]
+    end
+
+    subgraph Harness2 ["Harness 2: Official Antigravity Plugin (storyboard-studio v1.2.0)"]
+        AGY["Antigravity Native Intelligence ($0.00 LLM Spend)<br/>5 Progressive Skills • rules/AGENTS.md • PreToolUse Guard • Optional run_workflow"]
+        MCP["100% Local On-Demand Stdio FastMCP Server (storyboard-agent/mcp_server.py)<br/>21 Strictly Non-LLM sb_* Tools + tool_cli.py Mirror"]
+        AGY --> MCP
+    end
+
+    subgraph WebStudio ["Web Studio UI (web/server.py + web/agy_bridge.py)"]
+        UI["FastAPI + SSE Live Console • Dual Asset Upload/Folder Scan • HITL Revision Gate • Itemized Cost Drawer • Auto-Detected AGY / ADK Harness Selector"]
+    end
+
+    ADK --> CORE
+    ADK --> TOOLS
+    MCP --> CORE
+    MCP --> TOOLS
+    UI --> ADK
+    UI -. "Local ConversationService (when AGY active)" .-> AGY
 ```
 
 ---
 
-## Core Capabilities & Engineering Innovations
+## Key Capabilities (RV7)
 
-### 1. Divergent Dual-Mode Execution
-- **Creative Mode (Visual-First)**:
-  - Visuals lead the production. Fast whiteboard drawing (720p H.264) is rendered first.
-  - If a sub-scene is marked as a climactic beat and Veo is enabled, an 8-second Veo clip is synthesized and seamlessly attached to the drawing ($V_{\text{total}} = V_{\text{draw}} + 8\text{s}$). No duration gate restricts Veo.
-  - The **Narration Refiner** calibrates the spoken word count to match the visual duration ($V_{\text{total}} + 1.5\text{s}$ hold).
-  - Gemini Native TTS (Aoede) synthesizes human-like narration, merged with zero cropping and burned subtitles.
-- **Strict Verbatim Mode (Audio-First)**:
-  - Source text is locked with 0 word alterations.
-  - Verbatim audio is synthesized first to measure exact spoken duration ($A_{\text{dur}}$).
-  - Whiteboard drawing speed adaptively scales to match $A_{\text{dur}}$.
-  - **Veo Duration Gate (Verbatim Mode Only)**: Evaluates $A_{\text{dur}} \ge V_{\text{draw}} + 6.0\text{s}$. If audio is too short, Veo is gated OFF to prevent unnatural frozen frames or dead air.
-
-### 2. Mandatory Grand Opening Title Scene
-- **Part 1, Sub-scene 1** (the very first scene of the entire video) is strictly enforced as a grand cinematic prologue.
-- The visual generator places a prominent, ornate title banner, marquee, or royal parchment scroll with bold comic typography displaying the movie's main title, introducing the historical saga before proceeding to the narrative beats.
-
-### 3. Ultra-Fast Whiteboard Animation Engine
-- Optimized stroke detection grids (`split_len=16`, `object_skip_rate=12`, `bg_object_skip_rate=20`) render full 720p drawings in **~2.28 seconds** (down from 15–20s).
-- **H.264 Normalization**: Automatically converts OpenCV `mp4v` output to native **H.264 (`yuv420p` @ 25.0 fps)** immediately upon release, preventing downstream bitstream decoding damage.
-
-### 4. Normalized 720p 25fps Filter-Complex Concatenation
-- Uses explicit FFmpeg `filter_complex` with aspect-ratio preservation and fixed 25fps timebases:
-  ```bash
-  [0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=25,setsar=1,format=yuv420p[v0];
-  [1:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=25,setsar=1,format=yuv420p[v1];
-  [v0][v1]concat=n=2:v=1:a=0[outv]
-  ```
-- Guaranteed **zero decoding errors** and zero dropped frames when attaching Veo clips to whiteboard drawings.
-
-### 5. Automatic Storage Cleanup & Transient Retries
-- **Sub-Scene Cleanup**: Once the final subtitled sub-scene video is verified, intermediate raw assets (drawing-only video, raw Veo clips, intermediate WAV audio, un-subtitled AV files, and segmentation JSON) are automatically deleted.
-- **Part Cleanup**: Once the Part Master video (`part_{i}_master.mp4`) is assembled and verified, the 6 individual sub-scene clips are purged.
-- **Retry Logic**: Key synthesis steps (TTS, Whiteboard drawing, AV merge) include automatic retry handling to gracefully recover from temporary network blips.
-
-### 6. Readable Dated Output Directories
-- Outputs are saved into self-describing, timestamped directories:
-  ```
-  output/YYYY-MM-DD-HH-MM-SS-<slugified-title>/
-  ├── gen_image_1.png                              # 3x2 Comic Grid
-  ├── part_1_master.mp4                            # Part 1 Master Video
-  ├── part_2_master.mp4                            # Part 2 Master Video
-  ├── part_3_master.mp4                            # Part 3 Master Video
-  └── YYYY-MM-DD-HH-MM-SS-<title>-master.mp4       # Final Assembled Movie
-  ```
+1. **Dual-Voice Human Storytelling (`Host` + `CoHost`)**:
+   - Single-pass `gemini-3.8-flash-tts` synthesis using `MultiSpeakerVoiceConfig` (`Host` = `Sulafat`, `CoHost` = `Puck`) + per-beat `SpeechMetadata(speaker, style)` at a calm `0.88x` pace (`112 WPM`, `24–34` conversational words/panel).
+   - **Zero-Jargon "Cafe Friend" Rule**: Every complex concept starts with a crisp 1-line everyday analogy; closes every *"Why Not?"* causal trade-off loop; mixes funny anecdotes, natural banter, and optional catchy 4-line rhymes.
+   - **Strict Verbatim & Audio-Locked Modes**: Preserves user autobiographies/monologues word-for-word (`script_editable=false`) and aligns visuals cleanly to user voiceovers (`audio_locked=true`).
+2. **`$0.00` Organic Pure-NumPy Musical Soundtracks & Studio SFX**:
+   - Synthesizes genuinely warm stereo `44.1 kHz` acoustic/lo-fi background scores purely in NumPy (`tools/music_primitives.py`) — Karplus-Strong plucked acoustic guitar/harp/pizzicato, warm felt/Rhodes chords, upright bass/cello pads, lo-fi brushed shaker, and warm stereo hall reverb (`<= -1.5 dBFS`, 0 clipping) across 5 calibrated mood presets (`playful_anecdote`, `curious_explainer`, `dramatic_tension`, `warm_uplifting`, `rhythmic_poem`).
+   - Automatically sidechain-ducks beneath narration at `-22 dB` alongside `$0.00` procedural Studio SFX (marker Foley, whooshes, callout pops, chapter swells). Optional Lyria BGM (`lyria-3.5`) stays OFF by default and supports reusable `assets/bgm_library/` catalog matching (`BACKLOG-05`).
+3. **Hook-First Ultra-Lean Selective Omni (`<= 12%`) + Neon `window.SB.*` Canvas Animations (`88%+`)**:
+   - **Hard Opening-Hook Guarantee (`guarantee_opening_hook_omni: true`)**: Scene 1's opening action hook ALWAYS gets the `#1` `720p` `gemini-omni-1.2-flash` hero slot so viewers stay glued in the first 5 seconds.
+   - Remaining `88%–92%+` of panels run bespoke deterministic HTML5 Canvas 2D / SVG Path / Data Chart / SAM 3 RGBA-layer / WebGL2 motion scripts (`window.SB.*`, 21 primitives, exact `t === 0` pixel continuity, zero static holds `> 1.5s`).
+4. **Swappable Multilingual `<svg>` Overlays & Translated Word-Pop Subtitles**:
+   - `image_gen.zero_text_in_image_gen: true` keeps generated artwork 100% text-free (zero `360p` text blur).
+   - `image_gen.defer_svg_to_master: true` keeps `master_clean.mp4` 100% callout-free and saves timed `svg_overlays.json` + `overlays/<lang>/` so `sb_translate_video` / `TranslationAgent` can swap in crisp Devanagari/target-language vector `<svg>` callouts AND color-pop HarfBuzz Unicode subtitles (`subtitles.translated_word_pop: true`) in one pass!
+5. **Web Studio UI with Live Antigravity Auto-Detection**:
+   - Automatically probes the documented local Antigravity `ConversationService` (`GET /api/harness/status`).
+   - **Only shows the `Standalone ADK` vs `Antigravity AGY ($0 LLM)` selector when Antigravity is reachable**; stays cleanly hidden in standalone/Cloud Run deployments.
+   - Includes drag-and-drop multi-file uploads (images, PDF, DOCX, audio, video), localhost folder scanner, multi-turn HITL plan review/revision, read-only past run inspector, live itemized cost drawer, and one-click multilingual translation.
+6. **Zero Silent Incomplete Stories & Exact Itemized Cost Telemetry**:
+   - Automatic `.webp`/RGBA/CMYK → RGB `.png` normalization, ref-drop grid retry, failed-chapter sequential recovery, and strict completeness gating (`allow_partial_assembly=false`) preserving `work/` + `main.py resume` on any failure.
+   - Live pricing registry + per-run `RunCostLedger` writing `cost_report.json` by scene, agent, and modality, guarded by optional hard USD caps.
 
 ---
 
-## Directory Structure
+## Verified Real-Run Cost & Quality Benchmarks
 
-```
-storyboard-ai/
-├── storyboard-agent/
-│   ├── agents/                           # Pure Google ADK Agents
-│   │   ├── __init__.py                   # Exporting factory methods
-│   │   ├── director_agent.py             # Level 1 Showrunner (Search Grounding & Movie Concat)
-│   │   ├── writer_agent.py               # Level 2 Screenplay & Verbatim Chunker
-│   │   ├── part_production_agent.py      # Level 2 Episodic Director (6 Sub-Scene Coordinator)
-│   │   └── tools_common.py               # Common ADK State Tools & Media Processors
-│   ├── assets/                           # Drawing hand and mask assets
-│   ├── config.py                         # Global configuration (Veo, SAM, Resolution, Models)
-│   ├── cost_tracker.py                   # Token and financial expenditure auditor
-│   ├── main.py                           # Interactive CLI entrypoint
-│   ├── state.py                          # Session and production data models
-│   ├── tests/                            # Complete isolated test suite
-│   │   ├── test_tool_panel_veo_concat.py # Unit test: Drawing + Veo lossless concat
-│   │   ├── test_subagent_panel.py        # Unit test: Sub-agent single panel & gate
-│   │   ├── test_adk_3part_movie.py       # Integration test: 3-Part movie production
-│   │   └── ...                           # Component unit tests
-│   └── tools/                            # Low-level CV, GenAI & Media tools
-│       ├── draw_animation.py             # Fast Whiteboard Drawing Engine
-│       ├── grid_panel_tool.py            # 3x2 Grid Slicer & Comic Framing
-│       ├── image_gen_tool.py             # Gemini 3.1 Flash Image Interface
-│       ├── media_tools.py                # Normalized FFmpeg Concat, Veo & Subtitle Burner
-│       ├── narration_refiner.py          # Narration Word Calibration
-│       ├── reference_evaluator.py        # Portrait Grounding (DDGS + Wikipedia)
-│       ├── segmentation_tool.py          # SAM 3 Instance Segmentation
-│       ├── tts_tool.py                   # Gemini Native Aoede TTS
-│       └── utils.py                      # Global media utilities & output management
-├── requirements.txt                      # Project dependencies
-└── README.md                             # Documentation
-```
+Head-to-head real production runs on *"How Currency Exchange Rates Are Decided (USD to INR)"*:
+
+| Metric | RV4 Standalone ADK | RV5 AGY-Native | **RV6 AGY-Native Humanized (English)** | **RV6 + Hindi Dub (Combined)** |
+| :--- | ---: | ---: | ---: | ---: |
+| **Chapters Completed** | 9 / 10 (Ch 2 skipped) | 10 / 10 (40 panels) | **8 / 8 (32 panels, 0 JS errors)** | **8 / 8 English + Hindi** |
+| **Runtime** | `12m 20s` | `12m 40s` | **`7m 57s`** (`476.9s`) | **`7m 57s` EN + `8m 01s` HI** |
+| **Total API Cost** | `$4.9679` | `$2.4329` | **`$1.0178`** | **`$1.1291`** (`+$0.1113` HI dub) |
+| **Cost / Minute** | `$0.4029 / min` | `$0.1921 / min` | **`$0.1281 / min`** (**3.15× cheaper!**) | **`$0.0139 / min`** incremental dub |
+| **LLM / ImageGen / Lyria** | `~$2.40` / `$0.52` / `$0` | `$0` / `$0.58` / `$0` | **`$0.0000` / `$0.0000` / `$0.0000`** | **`$0.0000` / `$0.0000` / `$0.0000`** |
+| **Audio & Motion Audit** | `97.7%` motion | `99.47%` motion | **`99.27%` motion, `0` freezes `>1.5s`, `0.026s` A/V** | **`98.44%` motion, 180 HarfBuzz Devanagari cues** |
 
 ---
 
 ## Quick Start
 
 ### 1. Prerequisites
-- Python 3.10+ (Conda environment recommended)
-- `ffmpeg` installed and available on system PATH
-- A Google Gemini API Key (`GEMINI_API_KEY`)
+- **Python 3.10+** (this workspace uses `~/miniconda3/python.exe`)
+- **`ffmpeg` & `ffprobe`** on `PATH`
+- **Chromium / Chrome** (for offline Playwright Canvas 2D `window.SB.*` rendering)
+- **`GEMINI_API_KEY`** in your environment or `.env` file
 
-### 2. Installation
-```bash
-# Clone the repository
-git clone https://github.com/your-username/storyboard-ai.git
-cd storyboard-ai
-
-# Activate your environment
-conda activate storyboard-ai
-
-# Install dependencies
-pip install -r requirements.txt
+### 2. Install Dependencies
+```powershell
+& "$env:USERPROFILE\miniconda3\python.exe" -m pip install -r requirements.txt
 ```
 
-### 3. Environment Configuration
-Create a `.env` file or export your Gemini API key:
-```bash
-export GEMINI_API_KEY="your-gemini-api-key"
+### 3. Option A — Official Antigravity Plugin (`$0.00` LLM Spend, Recommended)
+Workspace discovery works automatically via `.agents/plugins.json`. To install/sync globally across all Antigravity workspaces (with local zero-overhead Stdio MCP — zero remote hosting, zero open ports):
+
+```powershell
+& "$env:USERPROFILE\miniconda3\python.exe" scripts/install_agy_plugin.py
+& "$env:USERPROFILE\miniconda3\python.exe" scripts/install_agy_plugin.py --check
 ```
 
-Configure settings in `storyboard-agent/config.py`:
-- `ENABLE_VEO = True` (or `False` to run without Veo)
-- `ENABLE_SAM = True` (or `False` to run without Cloud Run SAM 3)
-- `OUTPUT_WIDTH = 1280`, `OUTPUT_HEIGHT = 720` (Standard 720p HD)
+Then ask Antigravity directly:
+> *"Create a 3-minute whiteboard explainer video about how UPI instant payments settle in real time."*
 
-### 4. Running the Web Studio UI
-Launch the interactive web UI:
-```bash
-python run_ui.py
+### 4. Option B — Interactive Web Studio UI (ADK + Auto-Detected AGY Bridge)
+```powershell
+& "$env:USERPROFILE\miniconda3\python.exe" run_ui.py
 ```
-Open **http://localhost:8080** in your browser.
-- **Real-time Live Working Scene Player**: Live video preview as whiteboard drawings, Veo clips, and panel audio are created.
-- **Interactive HITL Review Gate**: Turn 1 pauses for human director approval of the structured screenplay before Turn 2 video production begins.
-- **Per-Run Output Directories**: Every run automatically creates a new timestamped folder in `output/` with all intermediate and master assets.
-- **Multi-Tab Asset Gallery & Folder Explorer**: Browse character portraits, 3x2 comic grids, sliced 720p panels, and part masters.
+Open **http://localhost:8080** in your browser. When launched inside an environment where Antigravity's local server is active (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`), the **Execution Harness Selector (`Standalone ADK` vs `Antigravity AGY ($0 LLM)`)** appears automatically.
 
-### 5. Running the CLI Entrypoint
-```bash
-python storyboard-agent/main.py
+### 5. Option C — Standalone ADK CLI
+```powershell
+# Create a new video (interactive HITL confirmation before paid media)
+& "$env:USERPROFILE\miniconda3\python.exe" storyboard-agent/main.py create "How UPI Instant Payments Work"
+
+# Resume an interrupted/incomplete run from its checkpoint manifest
+& "$env:USERPROFILE\miniconda3\python.exe" storyboard-agent/main.py resume --run-dir output/<run-folder>
+
+# Translate an existing run into Hindi/Marathi (swaps SVGs + word-pop Unicode subtitles)
+& "$env:USERPROFILE\miniconda3\python.exe" storyboard-agent/main.py translate --run-dir output/<run-folder> --target-language hindi
 ```
 
 ### 6. Cloud Run Deployment
-The application is pre-configured for Google Cloud Run:
 ```bash
-# Build and deploy directly from source
 gcloud run deploy storyboard-ai-studio \
   --source . \
   --region us-central1 \
   --set-env-vars GEMINI_API_KEY="your-gemini-api-key" \
   --allow-unauthenticated
 ```
+`Dockerfile` pre-installs `ffmpeg`, Chromium (`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium`), and Noto/DejaVu Unicode fonts (`fonts-noto-core`, `fonts-noto-extra`, `fonts-dejavu-core`) for crisp Indic/Devanagari & global subtitle shaping.
 
-### 7. Running Unit Tests
-Unit tests are located in `storyboard-agent/tests/`:
-```bash
-# Test Web UI server & multi-turn HITL lifecycle
-python storyboard-agent/tests/test_ui_server.py
+---
 
-# Test ADK 2.0 two-level graph workflow & HITL review gate
-python storyboard-agent/tests/test_adk_workflow_hitl.py
+## Configuration Reference (`config/storyboard.yaml`)
+
+All settings live in `config/storyboard.yaml` with typed Pydantic validation (`storyboard-agent/core/config.py`) and environment-variable overrides:
+
+| Section | Key | RV7 Default | Description |
+| :--- | :--- | :--- | :--- |
+| `image_gen` | `grid_layout` / `zero_text_in_image_gen` / `defer_svg_to_master` | `"2x2"` / `true` / `true` | Full-bleed `16:9` text-free panels; callouts deferred to `overlays/<lang>/` + `svg_overlays.json` |
+| `video_gen` | `max_omni_ratio` / `max_hero_clips_per_video` / `guarantee_opening_hook_omni` | `0.12` / `2` / `true` | Hook-first ultra-lean Omni (`720p` hero + `360p` action); `88%+` routed to Neon `Liveliness` |
+| `liveliness` | `model` / `thinking_level` / `max_static_hold_sec` | `"gemini-4-neon"` / `"medium"` / `1.5` | Deterministic `window.SB.*` Canvas 2D / SVG / WebGL2 motion |
+| `tts` | `dual_voice_enabled` / `voice` / `secondary_voice` / `speaking_rate` | `true` / `"Sulafat"` / `"Puck"` / `0.88` | Single-pass dual-voice `Host`/`CoHost` dialogue at calm `112 WPM` |
+| `bgm` | `enabled` / `procedural_music_enabled` / `library_mode` | `false` / `true` / `"reuse_or_generate"` | `$0.00` pure-NumPy organic music default ON; Lyria OFF by default with reusable catalog |
+| `subtitles` | `word_pop_enabled` / `translated_word_pop` | `true` / `true` | WCAG AAA HarfBuzz word-pop highlighting for English & translated dubs |
+| `budget` | `warn_at_usd` / `max_run_usd` / `enforce_hard_cap` | `3.00` / `8.00` / `false` | Live spend alerts and optional hard budget cap |
+
+---
+
+## Project Layout
+
+```text
+storyboard-ai/
+├── config/
+│   ├── storyboard.yaml                  # Single source of truth for RV7 defaults
+│   └── pricing_snapshot.json            # Offline Gemini/SAM pricing fallback table
+├── plugins/storyboard-studio/           # Official Antigravity Plugin (v1.2.0)
+│   ├── plugin.json                      # Strict plugin manifest (3 starter prompts)
+│   ├── mcp_config.json                  # Local on-demand Stdio MCP config (21 tools)
+│   ├── hooks.json + hooks/pre_media_guard.py  # <50ms silent key & budget cap guard
+│   ├── rules/AGENTS.md                  # Standing invariants (HITL, zero-text, 100% chapters)
+│   ├── workflows/produce_chapters.py    # Optional parallel run_workflow template
+│   └── skills/                          # 5 progressive-disclosure skills + references/
+│       ├── storyboard-director/
+│       ├── storyboard-scene-producer/
+│       ├── storyboard-liveliness-coder/
+│       ├── storyboard-music-composer/
+│       └── storyboard-translator/
+├── storyboard-agent/
+│   ├── core/                            # Config, Pricing, CostLedger, Manifest, Ingestion, 21-tool MediaGateway
+│   ├── agents/                          # ADK 2.11 Director, StoryArchitect, MotionDirector, SceneProducer, Liveliness, MusicComposer, Translator
+│   ├── tools/                           # Grid/Slicer, SAM 3, Ink-Stroke Draw, Omni, Canvas SB.*, Deferred SVG, Dual-Voice TTS, Music DSP, SFX
+│   ├── mcp_server.py                    # Local Stdio FastMCP server (21 non-LLM sb_* tools)
+│   ├── tool_cli.py                      # JSON-in/JSON-out CLI mirror of all 21 tools
+│   ├── main.py                          # Standalone ADK CLI (create / resume / translate)
+│   └── tests/                           # 100% offline unit, eval & integration suites ($0.00 spend)
+├── web/
+│   ├── server.py                        # FastAPI REST + SSE studio server
+│   ├── runner_service.py                # Per-run ADK & AGY runner orchestration
+│   ├── agy_bridge.py                    # Documented local Antigravity ConversationService bridge
+│   └── static/                          # Modern Studio UI (index.html, app.js, styles.css)
+├── scripts/install_agy_plugin.py        # Global plugin installer & --check verifier
+├── Dockerfile                           # Cloud Run container (ffmpeg + Chromium + Noto Indic fonts)
+└── requirements.txt                     # Verified RV7 dependencies
+```
+
+---
+
+## Testing & Verification (`$0.00` Live Spend)
+
+All automated tests run 100% offline with zero live Gemini API calls:
+
+```powershell
+# Full offline unit, eval, and integration suite (incl. headless Chrome Web UI Playwright E2E)
+& "$env:USERPROFILE\miniconda3\python.exe" -m pytest storyboard-agent/tests/unit storyboard-agent/tests/evals storyboard-agent/tests/integration -v
+
+# Static quality gate (10.00/10 pylint)
+& "$env:USERPROFILE\miniconda3\python.exe" -m pylint --rcfile=.pylintrc web/ storyboard-agent/core/ storyboard-agent/agents/ storyboard-agent/tools/ scripts/install_agy_plugin.py
+
+# Frontend & Motion Primitives JS syntax verification
+node --check web/static/app.js
+node --check storyboard-agent/tools/motion_primitives.js
 ```
 
 ---

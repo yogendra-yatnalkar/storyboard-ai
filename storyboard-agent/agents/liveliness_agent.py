@@ -1,14 +1,16 @@
-"""LivelinessAgent for Storyboard AI v2 (RV2 Zero-Freeze Motion Engine).
+"""LivelinessAgent for Storyboard AI v2 (RV5 Hybrid Code Motion & Zero-Freeze Engine).
 
-Runs on ``gemini-4-neon`` with ``thinking_level="medium"`` (configurable via
-``cfg.liveliness``). Takes a completed 16:9 whiteboard panel, optional SAM 3
-RGBA object layers, the spoken narration beat, and the exact remaining audio
-duration ``T`` seconds, and generates clean, self-contained HTML5 Canvas 2D
-``function renderFrame(ctx, t, duration, assets) { ... }`` code that:
+Runs on ``gemini-4-neon`` with ``thinking_level="medium"`` by default (configurable
+via ``cfg.liveliness.model`` / ``cfg.liveliness.thinking_level``, e.g., to
+``gemini-4-helium``). Takes a completed 16:9 whiteboard panel,
+optional SAM 3 RGBA object layers, the visual description & spoken narration beat, and
+the exact target duration ``T`` seconds, and generates clean, self-contained HTML5
+Canvas 2D / SVG / WebGL2 ``function renderFrame(ctx, t, duration, assets, SB) { ... }``
+code powered by the offline ``window.SB`` Motion Primitives Toolkit:
 1. Matches the completed panel pixel-for-pixel at ``t === 0`` (zero jump cut!).
-2. Animates SAM-segmented objects gently (breathing, floating, sway), pulses
-   selective-color glows, adds tasteful whiteboard vector accents/sparkles/arrows,
-   and applies subtle focus pan/zoom — completely eliminating frozen still frames!
+2. Serves BOTH as the **primary post-drawing animator for ``code_animation`` sub-scenes**
+   (charts, graphs, diagrams, maps, exchange-rate curves, SAM RGBA cutouts) AND for
+   filling remaining audio duration after Omni clips.
 3. Self-heals automatically on JS syntax/runtime errors (up to
    ``cfg.liveliness.max_codegen_retries`` retries feeding the exact ``js_error``
    diagnostic back to Gemini).
@@ -182,17 +184,34 @@ def build_default_liveliness_js(
     narration: str = "",
     selective_colors: Optional[Sequence[str]] = None,
     color_bible: Optional[dict[str, str]] = None,
+    visual_description: str = "",
 ) -> str:
-    """Deterministic zero-jump-cut HTML5 Canvas 2D fallback script (offline-safe).
+    """Deterministic zero-jump-cut HTML5 Canvas 2D + ``window.SB`` fallback script (offline-safe).
 
-    Guarantees pixel-exact match to ``assets.panel`` at ``t === 0``, gentle
-    breathing/floating on SAM RGBA layers (or subtle Ken-Burns focus zoom when
-    no SAM layers exist), and crisp selective-color whiteboard accent glints.
+    Guarantees pixel-exact match to ``assets.panel`` at ``t === 0``, leverages ``SB.*``
+    Motion Primitives when available (SAM RGBA layer float/sway/pulse, smooth camera,
+    sparkles, WebGL2 glow, directional arrows/flow particles for diagram/chart scenes),
+    and falls back safely even if called without ``SB``.
     """
-    del narration
     accent, secondary = _pick_accent_hexes(selective_colors, color_bible=color_bible)
+    combined_hint = f"{narration} {visual_description}".lower()
+    is_flow_or_chart = any(
+        kw in combined_hint
+        for kw in ("chart", "graph", "rate", "currency", "trade", "arrow", "flow", "map", "route", "diagram")
+    )
+    flow_snippet = (
+        "    if (hasSB) {\n"
+        "      const pts = [{x: w * 0.16, y: h * 0.72}, {x: w * 0.48, y: h * 0.50}, {x: w * 0.82, y: h * 0.34}];\n"
+        f"      SB.drawAnimatedArrow(ctx, pts, SB.easeOutCubic(p) * ramp, '{accent}', 3.5);\n"
+        f"      SB.drawFlowParticles(ctx, pts, t, 6, '{secondary}', 4.5);\n"
+        "    }\n"
+        if is_flow_or_chart
+        else ""
+    )
     return (
-        "function renderFrame(ctx, t, duration, assets) {\n"
+        "function renderFrame(ctx, t, duration, assets, SB) {\n"
+        "  const sb = SB || (typeof window !== 'undefined' ? window.SB : null);\n"
+        "  const hasSB = !!(sb && typeof sb.applyCamera === 'function');\n"
         "  const w = assets.width || 1280;\n"
         "  const h = assets.height || 720;\n"
         "  const dur = Math.max(0.25, duration || 1.0);\n"
@@ -202,58 +221,64 @@ def build_default_liveliness_js(
         "  ctx.fillRect(0, 0, w, h);\n"
         "  const hasMultiLayers = Array.isArray(assets.layers) && assets.layers.length > 1 && assets.backdrop;\n"
         "  if (hasMultiLayers) {\n"
-        "    const zoom = 1.0 + 0.018 * p * ramp;\n"
+        "    const zoom = 1.0 + 0.022 * p * ramp;\n"
         "    ctx.save();\n"
-        "    ctx.translate(w * 0.5, h * 0.5);\n"
-        "    ctx.scale(zoom, zoom);\n"
-        "    ctx.translate(-w * 0.5, -h * 0.5);\n"
+        "    if (hasSB) {\n"
+        "      sb.applyCamera(ctx, {zoom: zoom, panX: 0, panY: 0, focusX: w * 0.5, focusY: h * 0.5});\n"
+        "    } else {\n"
+        "      ctx.translate(w * 0.5, h * 0.5); ctx.scale(zoom, zoom); ctx.translate(-w * 0.5, -h * 0.5);\n"
+        "    }\n"
         "    ctx.drawImage(assets.backdrop, 0, 0, w, h);\n"
         "    for (let i = 0; i < assets.layers.length; i++) {\n"
         "      const layer = assets.layers[i];\n"
         "      if (!layer || !layer.img) continue;\n"
-        "      const phase = i * 1.35;\n"
-        "      const dy = Math.sin(t * 2.1 + phase) * 5.0 * ramp;\n"
-        "      const dx = Math.cos(t * 1.4 + phase) * 2.5 * ramp;\n"
-        "      const sc = 1.0 + Math.sin(t * 1.7 + phase) * 0.012 * ramp;\n"
-        "      const cx = layer.x + layer.w * 0.5;\n"
-        "      const cy = layer.y + layer.h * 0.5;\n"
-        "      ctx.save();\n"
-        "      ctx.translate(cx + dx, cy + dy);\n"
-        "      ctx.scale(sc, sc);\n"
-        "      ctx.drawImage(layer.img, -layer.w * 0.5, -layer.h * 0.5, layer.w, layer.h);\n"
-        "      ctx.restore();\n"
+        "      if (hasSB && i % 3 === 0) {\n"
+        "        sb.drawLayerFloat(ctx, layer, t, 5.5 * ramp, 0.45 + i * 0.07);\n"
+        "      } else if (hasSB && i % 3 === 1) {\n"
+        "        sb.drawLayerSway(ctx, layer, t, 1.8 * ramp, 0.38);\n"
+        "      } else if (hasSB) {\n"
+        f"        sb.drawLayerPulse(ctx, layer, t, 0.018 * ramp, '{accent}');\n"
+        "      } else {\n"
+        "        const dy = Math.sin(t * 2.1 + i * 1.35) * 5.0 * ramp;\n"
+        "        ctx.drawImage(layer.img, layer.x, layer.y + dy, layer.w, layer.h);\n"
+        "      }\n"
         "    }\n"
         "    ctx.restore();\n"
         "  } else if (assets.panel) {\n"
         "    const zoom = 1.0 + 0.032 * p * ramp;\n"
         "    const panX = Math.sin(p * Math.PI) * 10.0 * ramp;\n"
         "    ctx.save();\n"
-        "    ctx.translate(w * 0.5 - panX, h * 0.5);\n"
-        "    ctx.scale(zoom, zoom);\n"
-        "    ctx.translate(-w * 0.5, -h * 0.5);\n"
+        "    if (hasSB) {\n"
+        "      sb.applyCamera(ctx, {zoom: zoom, panX: -panX, panY: 0, focusX: w * 0.5, focusY: h * 0.5});\n"
+        "    } else {\n"
+        "      ctx.translate(w * 0.5 - panX, h * 0.5); ctx.scale(zoom, zoom); ctx.translate(-w * 0.5, -h * 0.5);\n"
+        "    }\n"
         "    ctx.drawImage(assets.panel, 0, 0, w, h);\n"
         "    ctx.restore();\n"
         "  }\n"
         "  if (ramp > 0.001) {\n"
-        "    ctx.save();\n"
-        "    ctx.globalAlpha = 0.22 * Math.sin(p * Math.PI) * ramp;\n"
-        "    for (let k = 0; k < 4; k++) {\n"
-        f"      const col = (k % 2 === 0) ? '{accent}' : '{secondary}';\n"
-        "      ctx.strokeStyle = col;\n"
-        "      ctx.fillStyle = col;\n"
-        "      const angle = t * 1.2 + k * 1.57;\n"
-        "      const sx = w * (0.22 + 0.19 * k) + Math.cos(angle) * 12.0;\n"
-        "      const sy = h * (0.18 + 0.15 * (k % 2)) + Math.sin(angle) * 8.0;\n"
-        "      const r = 4.0 + 2.5 * Math.sin(t * 3.0 + k);\n"
-        "      ctx.beginPath();\n"
-        "      ctx.moveTo(sx - r, sy);\n"
-        "      ctx.lineTo(sx + r, sy);\n"
-        "      ctx.moveTo(sx, sy - r);\n"
-        "      ctx.lineTo(sx, sy + r);\n"
-        "      ctx.lineWidth = 1.8;\n"
-        "      ctx.stroke();\n"
+        f"{flow_snippet}"
+        "    if (hasSB) {\n"
+        f"      sb.renderWebGLGlow(ctx, w * 0.5, h * 0.48, 120 * ramp, t, '{accent}');\n"
+        "      sb.drawSparkleField(\n"
+        f"        ctx, {{x: w * 0.12, y: h * 0.24, w: w * 0.76, h: h * 0.50}}, t, 6, '{secondary}'\n"
+        "      );\n"
+        "    } else {\n"
+        "      ctx.save();\n"
+        "      ctx.globalAlpha = 0.22 * Math.sin(p * Math.PI) * ramp;\n"
+        "      for (let k = 0; k < 4; k++) {\n"
+        f"        const col = (k % 2 === 0) ? '{accent}' : '{secondary}';\n"
+        "        ctx.strokeStyle = col;\n"
+        "        const angle = t * 1.2 + k * 1.57;\n"
+        "        const sx = w * (0.22 + 0.19 * k) + Math.cos(angle) * 12.0;\n"
+        "        const sy = h * (0.26 + 0.15 * (k % 2)) + Math.sin(angle) * 8.0;\n"
+        "        const r = 4.0 + 2.5 * Math.sin(t * 3.0 + k);\n"
+        "        ctx.beginPath(); ctx.moveTo(sx - r, sy); ctx.lineTo(sx + r, sy);\n"
+        "        ctx.moveTo(sx, sy - r); ctx.lineTo(sx, sy + r);\n"
+        "        ctx.lineWidth = 1.8; ctx.stroke();\n"
+        "      }\n"
+        "      ctx.restore();\n"
         "    }\n"
-        "    ctx.restore();\n"
         "  }\n"
         "}\n"
     )
@@ -286,6 +311,8 @@ def generate_liveliness_js_code(
     duration_sec: float,
     *,
     narration: str = "",
+    visual_description: str = "",
+    is_primary_code_animator: bool = False,
     selective_colors: Optional[Sequence[str]] = None,
     color_bible: Optional[dict[str, str]] = None,
     previous_js_code: Optional[str] = None,
@@ -296,7 +323,7 @@ def generate_liveliness_js_code(
     config: Optional[StoryboardConfig] = None,
     client: Any = None,
 ) -> str:
-    """Ask ``gemini-4-neon`` (``medium`` thinking) to author Canvas 2D ``renderFrame`` code."""
+    """Ask ``LivelinessAgent`` (default ``gemini-4-neon medium``) to author ``SB.*`` Canvas 2D JS."""
     cfg = _resolve_cfg(config)
     ledger = get_current_ledger()
     if ledger is not None and ledger.is_hard_cap_exceeded():
@@ -304,6 +331,7 @@ def generate_liveliness_js_code(
             narration=narration,
             selective_colors=selective_colors,
             color_bible=color_bible,
+            visual_description=visual_description,
         )
 
     eff_client = client if client is not None else utils.get_genai_client()
@@ -312,10 +340,12 @@ def generate_liveliness_js_code(
             narration=narration,
             selective_colors=selective_colors,
             color_bible=color_bible,
+            visual_description=visual_description,
         )
 
     model_id = cfg.liveliness.model
     thinking_level = cfg.liveliness.thinking_level
+    use_sb_lib = bool(getattr(cfg.liveliness, "use_motion_primitives_library", True))
     registry = get_model_registry()
     layer_inventory = extracted_layers.to_prompt_inventory()
     primary_hex, secondary_hex = _pick_accent_hexes(selective_colors, color_bible=color_bible)
@@ -338,16 +368,51 @@ def generate_liveliness_js_code(
             "FIX the JavaScript error completely and output clean, valid, bug-free JS!\n"
         )
 
+    role_line = (
+        "ROLE: PRIMARY POST-DRAWING ANIMATOR (`code_animation` tier) — bring this completed "
+        "1280x720 whiteboard panel to vivid life using SAM 3 RGBA cutouts & SB.* motion graphics!"
+        if is_primary_code_animator
+        else "ROLE: POST-VIDEO CONTINUATION ANIMATOR — smoothly continue motion with zero freeze."
+    )
+    sb_toolkit_doc = (
+        "\nPRE-LOADED `SB` MOTION PRIMITIVES TOOLKIT (5th arg `SB` / `window.SB` — ALWAYS AVAILABLE!):\n"
+        "- Math/Easing: SB.clamp(v, min, max), SB.lerp(a, b, t), SB.easeOutCubic(t), "
+        "SB.easeInOutCubic(t), SB.easeOutBack(t, overshoot), SB.spring(t, stiffness, damping), "
+        "SB.pulse(t, freq, min, max)\n"
+        "- Camera: SB.applyCamera(ctx, {zoom, panX, panY, focusX, focusY})\n"
+        "- SAM RGBA Layer Animators (exact identity at t===0!): "
+        "SB.drawLayerFloat(ctx, layer, t, ampY, freq), SB.drawLayerSway(ctx, layer, t, deg, freq), "
+        "SB.drawLayerPulse(ctx, layer, t, scaleAmp, glowColor), "
+        "SB.drawLayerOrbit(ctx, layer, t, cx, cy, rx, ry, speed)\n"
+        "- Whiteboard Storytelling & WebGL2: "
+        "SB.drawAnimatedArrow(ctx, [{x,y},...], progress, color, width), "
+        "SB.drawFlowParticles(ctx, [{x,y},...], t, count, color, radius), "
+        "SB.drawDataChart(ctx, {type:'line'|'bar'|'balance', title, x, y, w, h, data, labels, "
+        "yPrefix, ySuffix, primaryColor, secondaryColor, progress, leftValue, rightValue, "
+        "leftLabel, rightLabel}), "
+        "SB.drawMarkerHighlight(ctx, x, y, w, h, progress, color), "
+        "SB.drawMagneticRings(ctx, x, y, t, color, maxRadius, ringCount), "
+        "SB.drawSparkleField(ctx, {x,y,w,h}, t, count, color), "
+        "SB.drawFocusHalo(ctx, x, y, radius, t, color), "
+        "SB.renderWebGLGlow(ctx, x, y, radius, t, color)\n"
+        "Prefer concise 30-60 line scripts composing `SB.*` primitives cleanly!\n"
+        if use_sb_lib
+        else ""
+    )
+
     prompt = (
-        "You are LivelinessAgent (gemini-4-neon) for Storyboard AI v2.\n"
+        f"You are LivelinessAgent ({model_id}) for Storyboard AI v2.\n"
+        f"{role_line}\n"
         "Write ONE clean, self-contained HTML5 Canvas 2D JavaScript function:\n"
-        "    function renderFrame(ctx, t, duration, assets) { ... }\n\n"
+        "    function renderFrame(ctx, t, duration, assets, SB) { ... }\n\n"
         f"TARGET DURATION: {duration_sec:.2f} seconds (1280x720 whiteboard panel @ {cfg.liveliness.fps}fps).\n"
+        f"VISUAL SUBJECT: {visual_description or 'Whiteboard illustration.'}\n"
         f"SPOKEN NARRATION BEAT: {narration or 'Smooth whiteboard storytelling continuation.'}\n"
-        f"COLOR BIBLE (USE THESE EXACT HEXES FOR ALL GLOWS/SPARKLES/ACCENTS): "
+        f"COLOR BIBLE (USE THESE EXACT HEXES FOR ALL GLOWS/SPARKLES/CHARTS/ARROWS): "
         f"Primary {primary_name} ({primary_hex}), Secondary {secondary_name} ({secondary_hex}).\n"
         f"SAM 3 RGBA LAYERS INVENTORY ({len(layer_inventory)} layer(s), mode={extracted_layers.mode}):\n"
-        f"{json.dumps(layer_inventory, indent=2)}\n\n"
+        f"{json.dumps(layer_inventory, indent=2)}\n"
+        f"{sb_toolkit_doc}\n"
         "ASSETS CONTRACT PROVIDED AT RUNTIME:\n"
         "- assets.panel: HTMLImageElement of the completed 1280x720 whiteboard panel\n"
         "- assets.backdrop: HTMLImageElement of the clean #FFFFFF-filled backdrop (objects removed)\n"
@@ -359,14 +424,14 @@ def generate_liveliness_js_code(
         "(e.g. ramp = Math.sin(Math.min(1, t / 0.5) * Math.PI * 0.5)) so frame 0 matches "
         "assets.panel pixel-for-pixel!\n"
         "2. ZERO DEAD STATIC FRAMES: Keep continuous, tasteful whiteboard motion across the full duration:\n"
-        "   - Gently float/breathe/sway individual assets.layers around their original (x, y) "
-        "anchor over assets.backdrop.\n"
-        "   - Add subtle selective-color glow pulses, delicate hand-drawn vector sparkles/orbits/arrows, "
-        "or gentle focus zoom/pan synchronized to the narration beat.\n"
+        "   - Animate individual assets.layers over assets.backdrop using SB.drawLayerFloat/Sway/Pulse.\n"
+        "   - For charts/data/economic/flow scenes, overlay crisp SB.drawDataChart / SB.drawAnimatedArrow / "
+        "SB.drawFlowParticles / SB.drawMarkerHighlight in clean whitespace (avoid top 22% & bottom 18% "
+        "subtitle zones!).\n"
         "   - Keep the #FFFFFF whiteboard crisp and readable (NEVER cover artwork with heavy dark overlays).\n"
-        "3. STRICTLY OFFLINE & DETERMINISTIC: Pure Canvas 2D API only. NO network requests, NO external fonts/images, "
-        "NO setTimeout/requestAnimationFrame, NO DOM manipulation outside ctx.\n"
-        "4. Return ONLY the raw JavaScript code defining `function renderFrame(ctx, t, duration, assets)`.\n"
+        "3. STRICTLY OFFLINE & DETERMINISTIC: Pure Canvas 2D / SB.* API only. NO network requests, "
+        "NO Math.random(), NO external fonts/images, NO setTimeout/requestAnimationFrame.\n"
+        "4. Return ONLY the raw JavaScript code defining `function renderFrame(ctx, t, duration, assets, SB)`.\n"
         f"{retry_section}"
     )
 
@@ -407,6 +472,7 @@ def generate_liveliness_js_code(
         narration=narration,
         selective_colors=selective_colors,
         color_bible=color_bible,
+        visual_description=visual_description,
     )
 
 
@@ -415,6 +481,8 @@ def generate_panel_liveliness(
     duration_sec: float,
     *,
     narration: str = "",
+    visual_description: str = "",
+    is_primary_code_animator: bool = False,
     segmentation_path: Optional[str] = None,
     selective_colors: Optional[Sequence[str]] = None,
     color_bible: Optional[dict[str, str]] = None,
@@ -494,6 +562,8 @@ def generate_panel_liveliness(
                 extracted_layers=extracted,
                 duration_sec=eff_duration,
                 narration=narration,
+                visual_description=visual_description,
+                is_primary_code_animator=is_primary_code_animator,
                 selective_colors=selective_colors,
                 color_bible=color_bible,
                 previous_js_code=prev_js,
@@ -643,13 +713,12 @@ def animate_panel_liveliness_tool(
 
 
 LIVELINESS_AGENT_INSTRUCTION = (
-    "You are LivelinessAgent (gemini-4-neon, medium thinking) for Storyboard AI v2.\n"
-    "MISSION: Eliminate frozen still frames after whiteboard hand-drawing completes.\n"
-    "Invoke `animate_panel_liveliness_tool` with the completed 16:9 panel image, SAM 3 RGBA "
-    "segmentation path (when available), spoken narration beat, and exact remaining duration `T` "
-    "seconds. The generated HTML5 Canvas 2D animation MUST match the panel pixel-for-pixel at "
-    "`t === 0` (zero jump cut) and animate SAM objects & selective-color whiteboard accents "
-    "smoothly across the full duration."
+    "You are LivelinessAgent (configured via cfg.liveliness, default gemini-4-neon medium) for Storyboard AI v2.\n"
+    "MISSION: Animate completed 16:9 whiteboard panels smoothly via `window.SB.*` Canvas 2D / SVG / WebGL2 "
+    "motion graphics (both as primary post-drawing animator for `code_animation` sub-scenes and to eliminate "
+    "frozen holds after Omni clips).\n"
+    "Invoke `animate_panel_liveliness_tool` with the completed panel image, SAM 3 RGBA segmentation path "
+    "(when available), narration beat, Color Bible, and exact target duration `T` seconds."
 )
 
 
@@ -657,21 +726,22 @@ def create_liveliness_agent(
     config: Optional[StoryboardConfig] = None,
     model: Optional[Any] = None,
 ) -> Agent:
-    """Build the real ADK 2.11 ``LivelinessAgent`` pinned to ``gemini-4-neon`` (``medium``)."""
+    """Build the real ADK 2.11 ``LivelinessAgent`` (default ``gemini-4-neon`` ``medium``)."""
     cfg = _resolve_cfg(config)
     registry = get_model_registry()
-    model_id = cfg.liveliness.model
+    model_id = str(getattr(cfg.liveliness, "model", None) or "gemini-4-neon")
+    thinking_level = str(getattr(cfg.liveliness, "thinking_level", None) or "medium")
     gen_cfg = registry.build_generate_content_config(
         model_id=model_id,
-        thinking_level=cfg.liveliness.thinking_level,
+        thinking_level=thinking_level,
         temperature=0.3,
     )
     return Agent(
         name="LivelinessAgent",
         description=(
-            "HTML5 Canvas 2D liveliness agent (gemini-4-neon medium). Animates SAM-segmented "
-            "whiteboard objects & selective-color accents cleanly after hand-drawing with "
-            "0-jump-cut continuity and automatic JS-error self-healing."
+            "HTML5 Canvas 2D / SVG / WebGL2 SB.* motion agent (default gemini-4-neon medium). "
+            "Animates SAM-segmented whiteboard objects, data charts, arrows & selective-color "
+            "accents cleanly after hand-drawing with 0-jump-cut continuity and JS self-healing."
         ),
         model=model if model is not None else model_id,
         instruction=LIVELINESS_AGENT_INSTRUCTION,

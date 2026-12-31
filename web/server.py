@@ -33,11 +33,16 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 # pylint: disable=wrong-import-position
+from tools.local_assets_tool import scan_local_assets_fn
 from web.runner_service import (
     ALLOWED_UPLOAD_EXTENSIONS,
     PathTraversalError,
     VALID_GRID_LAYOUTS,
+    VALID_HARNESSES,
+    VALID_VIDEO_RESOLUTIONS,
+    VALID_VIDEO_SCOPES,
     classify_upload_modality,
+    load_sfx_library_manifest,
     resolve_safe_input_folder,
     service,
 )
@@ -73,24 +78,57 @@ class ConfigOverrides(BaseModel):
         None,
         description="Storyboard grid layout: '2x2' (Full-Bleed 16:9), '3x2', or '3x3'",
     )
+    video_scope: Optional[str] = Field(
+        None,
+        description="Motion strategy: 'agent_selective', 'all_panels', 'none', 'climax', 'last_panel', 'random_50'",
+    )
     enable_video_gen: Optional[bool] = Field(
         None,
         description="Enable post-drawing AI video motion (ON by default)",
     )
-    video_resolution: Optional[str] = Field(None, description="Video motion resolution: '360p' or '720p'")
+    video_resolution: Optional[str] = Field(None, description="Legacy action video resolution: '360p' or '720p'")
+    hero_resolution: Optional[str] = Field(None, description="Hero clip resolution: '720p' or '360p'")
+    action_resolution: Optional[str] = Field(None, description="Action clip resolution: '360p' or '720p'")
     enable_liveliness: Optional[bool] = Field(
         None,
-        description="Enable Neon HTML5 Canvas 2D LivelinessAgent (ON by default)",
+        description="Enable Code Liveliness (Canvas 2D + SVG + WebGL, ON by default)",
     )
+    enable_dual_voice: Optional[bool] = Field(
+        None,
+        description="Enable Dual-Voice Dialogue (Host + CoHost per-beat modulation, ON by default)",
+    )
+    enable_procedural_music: Optional[bool] = Field(
+        None,
+        description="Enable $0.00 Code-Composed Musical Soundtrack (ON by default; Lyria stays OFF)",
+    )
+    guarantee_opening_hook_omni: Optional[bool] = Field(
+        None,
+        description="Guarantee Scene 1 opening action hook gets first 720p Omni Hero slot (ON by default)",
+    )
+    enable_sfx_library: Optional[bool] = Field(None, description="Enable Studio Procedural SFX library ($0.00)")
+    enable_ambient_bed: Optional[bool] = Field(None, description="Enable seamless procedural ambient pad ($0.00)")
+    enable_intro_outro: Optional[bool] = Field(None, description="Enable branded Intro/Outro cards")
     batch_api_mode: Optional[bool] = Field(None, description="Enable config-gated Gemini Batch API where supported")
     enable_sam: Optional[bool] = Field(None, description="Enable client-optimized SAM 3 segmentation")
-    enable_bgm: Optional[bool] = Field(None, description="Enable optional background music generation")
+    enable_bgm: Optional[bool] = Field(None, description="Enable optional Lyria BGM (OFF by default)")
+    max_run_usd: Optional[float] = Field(None, description="Optional max budget guardrail in USD")
+    enforce_budget_cap: Optional[bool] = Field(None, description="Hard-stop run when max_run_usd is reached")
+
+
+class ScanFolderRequest(BaseModel):
+    folder_path: str = Field(..., description="Local directory path to inspect safely")
+    max_depth: int = Field(3, ge=0, le=5, description="Maximum directory traversal depth")
+    max_files: int = Field(200, ge=1, le=500, description="Maximum files inspected")
 
 
 class CreateRunRequest(BaseModel):
     topic: str = Field("", description="Topic prompt, verbatim script, or instructions")
     verbatim_mode: bool = Field(False, description="Strict verbatim narration mode (script_editable=False)")
     requested_parts: Optional[int] = Field(None, description="Optional number of Parts (auto-decided if None)")
+    harness: str = Field(
+        "adk",
+        description="Execution harness: 'adk' (Standalone ADK) or 'agy' (Antigravity AGY $0 LLM)",
+    )
     input_folder: Optional[str] = Field(None, description="Optional local folder path containing mixed assets")
     uploaded_files: Optional[List[str]] = Field(None, description="Optional uploaded file paths from /api/uploads")
     upload_session_id: Optional[str] = Field(None, description="Optional staged upload session ID")
@@ -167,8 +205,70 @@ async def health_check():
 
 @app.get("/api/config")
 async def get_config():
-    """Returns active v2 pipeline configurations (with backward-compatible fields)."""
+    """Returns active v2/RV7 pipeline configurations (including AGY harness auto-detection)."""
     return service.get_pipeline_config()
+
+
+@app.get("/api/harness/status")
+async def get_harness_status():
+    """Returns live auto-detection status for the local Antigravity (AGY) harness."""
+    agy_status = service.get_agy_harness_status()
+    return {
+        "default_harness": "adk",
+        "supported_harnesses": list(VALID_HARNESSES),
+        "agy_harness": agy_status,
+    }
+
+
+@app.get("/api/sfx-library")
+async def get_sfx_library():
+    """Returns available procedural sound design assets from assets/sfx_library/library.json."""
+    return load_sfx_library_manifest()
+
+
+@app.post("/api/assets/scan-folder")
+async def scan_local_folder(req: ScanFolderRequest):
+    """
+    Safely scans a user-specified local folder (localhost mode) and returns an instant preview
+    of discovered images, documents (PDF/DOCX/TXT/MD), audio, and video assets.
+    """
+    try:
+        resolved_dir = resolve_safe_input_folder(req.folder_path)
+    except PathTraversalError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if not os.path.exists(resolved_dir):
+        raise HTTPException(status_code=404, detail=f"Folder not found: '{req.folder_path}'")
+    if not os.path.isdir(resolved_dir):
+        raise HTTPException(status_code=400, detail=f"Path is not a directory: '{req.folder_path}'")
+
+    scan_data = scan_local_assets_fn(
+        resolved_dir,
+        max_depth=req.max_depth,
+        max_files=req.max_files,
+    )
+    if scan_data.get("status") != "SUCCESS":
+        raise HTTPException(status_code=400, detail=scan_data.get("error", "Folder scan failed."))
+
+    return {
+        "status": "SUCCESS",
+        "folder_path": scan_data["folder_path"],
+        "counts": {
+            "images": scan_data.get("image_count", 0),
+            "documents": scan_data.get("document_count", 0),
+            "pdfs": scan_data.get("pdf_count", 0),
+            "docx": scan_data.get("docx_count", 0),
+            "audio": scan_data.get("audio_count", 0),
+            "video": scan_data.get("video_count", 0),
+            "total": scan_data.get("total_count", 0),
+        },
+        "images": scan_data.get("images", []),
+        "documents": scan_data.get("documents", []),
+        "audio_files": scan_data.get("audio_files", []),
+        "video_files": scan_data.get("video_files", []),
+        "truncated": scan_data.get("truncated", False),
+        "skipped_symlinks": scan_data.get("skipped_symlinks", 0),
+    }
 
 
 @app.post("/api/uploads")
@@ -270,33 +370,64 @@ async def create_and_start_run(req: CreateRunRequest, background_tasks: Backgrou
     overrides_dict: Dict[str, object] = {}
     if req.config_overrides is not None:
         raw_ov = req.config_overrides.model_dump(exclude_none=True)
-        if "video_resolution" in raw_ov and raw_ov["video_resolution"] not in ("360p", "720p"):
-            raise HTTPException(status_code=400, detail="video_resolution must be '360p' or '720p'.")
+        for res_key in ("video_resolution", "hero_resolution", "action_resolution"):
+            if res_key in raw_ov and raw_ov[res_key] not in VALID_VIDEO_RESOLUTIONS:
+                raise HTTPException(status_code=400, detail=f"{res_key} must be '360p' or '720p'.")
         if "grid_layout" in raw_ov and raw_ov["grid_layout"] not in VALID_GRID_LAYOUTS:
             raise HTTPException(
                 status_code=400,
                 detail=f"grid_layout must be one of {list(VALID_GRID_LAYOUTS)}.",
             )
+        if "video_scope" in raw_ov and raw_ov["video_scope"] not in VALID_VIDEO_SCOPES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"video_scope must be one of {list(VALID_VIDEO_SCOPES)}.",
+            )
+        if "max_run_usd" in raw_ov:
+            budget_val = float(raw_ov["max_run_usd"])
+            if budget_val <= 0.0 or budget_val > 500.0:
+                raise HTTPException(status_code=400, detail="max_run_usd must be between 0.01 and 500.0.")
         overrides_dict = raw_ov
+
+    harness_val = (req.harness or "adk").strip().lower()
+    if harness_val not in VALID_HARNESSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"harness must be one of {list(VALID_HARNESSES)}.",
+        )
+    if harness_val == "agy":
+        agy_status = service.get_agy_harness_status()
+        if not agy_status.get("available"):
+            reason = agy_status.get("reason") or "Antigravity local server not detected."
+            raise HTTPException(
+                status_code=400,
+                detail=f"Antigravity (AGY) harness is unavailable: {reason}",
+            )
 
     run = service.create_run(
         topic=topic_clean,
         verbatim_mode=req.verbatim_mode,
         requested_parts=req.requested_parts,
+        harness=harness_val,
         input_folder=validated_folder,
         uploaded_files=uploaded_paths,
         config_overrides=overrides_dict,
         output_base_dir=OUTPUT_DIR,
     )
 
-    background_tasks.add_task(service.start_turn_1, run)
+    if harness_val == "agy":
+        background_tasks.add_task(service.start_agy_run, run)
+    else:
+        background_tasks.add_task(service.start_turn_1, run)
 
     return {
         "status": "ACCEPTED",
         "run_id": run.run_id,
+        "harness": run.harness,
         "folder_name": run.folder_name,
         "output_dir": run.output_dir,
         "config_overrides": run.config_overrides,
+        "agy_conversation_id": run.agy_conversation_id,
     }
 
 

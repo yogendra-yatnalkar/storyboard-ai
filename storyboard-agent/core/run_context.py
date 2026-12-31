@@ -87,6 +87,16 @@ class RunContext:
         with self._video_lock:
             return self._video_calls_by_subscene.get(subscene_id, 0)
 
+    def load_video_call_counts(self, counts: Mapping[str, int]) -> None:
+        """Hydrate prior per-sub-scene video call counts across stateless calls."""
+        with self._video_lock:
+            for sub_id, cnt in counts.items():
+                if sub_id:
+                    self._video_calls_by_subscene[str(sub_id)] = max(
+                        self._video_calls_by_subscene.get(str(sub_id), 0),
+                        int(cnt),
+                    )
+
     def can_call_video(self, subscene_id: str) -> bool:
         """Return True iff video generation is enabled and sub-scene is under its call cap."""
         if not self.config.video_gen.enabled:

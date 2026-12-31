@@ -594,6 +594,53 @@ def test_word_pop_ass_marathi_devanagari_whole_word_safety_and_burn(tmp_path: Pa
     assert not list(tmp_path.glob("sub_tmp_*.ass"))
 
 
+def test_ensure_dark_bg_readable_hex_lifts_dark_accents_and_preserves_bright(tmp_path: Path) -> None:
+    """Dark accents (#1D4ED8, #8B0000) auto-lift to crisp readable luminance; bright #F59E0B stays intact."""
+    def _lum(hex_val: str) -> float:
+        raw = hex_val.lstrip("#")
+        return (
+            0.2126 * (int(raw[0:2], 16) / 255.0)
+            + 0.7152 * (int(raw[2:4], 16) / 255.0)
+            + 0.0722 * (int(raw[4:6], 16) / 255.0)
+        )
+
+    lifted_cobalt = media_tools.ensure_dark_bg_readable_hex("#1D4ED8")
+    lifted_crimson = media_tools.ensure_dark_bg_readable_hex("#8B0000")
+    kept_amber = media_tools.ensure_dark_bg_readable_hex("#F59E0B")
+    kept_saffron = media_tools.ensure_dark_bg_readable_hex("#E68A00")
+
+    assert lifted_cobalt != "#1D4ED8"
+    assert _lum(lifted_cobalt) >= 0.55
+    # Hue stays blue-dominant (B > R)
+    assert int(lifted_cobalt[5:7], 16) > int(lifted_cobalt[1:3], 16)
+
+    assert lifted_crimson != "#8B0000"
+    assert _lum(lifted_crimson) >= 0.55
+    # Hue stays red-dominant (R > B)
+    assert int(lifted_crimson[1:3], 16) > int(lifted_crimson[5:7], 16)
+
+    assert kept_amber == "#F59E0B"
+    assert kept_saffron == "#E68A00"
+
+    # End-to-end verification inside convert_transcript_to_word_pop_ass: dark cobalt lifts automatically
+    doc = TranscriptDocument(
+        run_id="cobalt_contrast",
+        language="english",
+        duration_seconds=1.5,
+        full_text="Rates move currencies.",
+        words=[
+            TranscriptWord(word="Rates", start_sec=0.05, end_sec=0.45),
+            TranscriptWord(word="move", start_sec=0.46, end_sec=0.85),
+            TranscriptWord(word="currencies.", start_sec=0.86, end_sec=1.40),
+        ],
+    )
+    ass_path = tmp_path / "cobalt_word_pop.ass"
+    media_tools.convert_transcript_to_word_pop_ass(doc, ass_path, accent_hex="#1D4ED8", language="english")
+    ass_text = ass_path.read_text(encoding="utf-8")
+    assert media_tools.hex_to_ass_bgr(lifted_cobalt) in ass_text
+    assert media_tools.hex_to_ass_bgr("#1D4ED8") not in ass_text
+
+
 def _extract_frame_gray_array(
     video_path: Path,
     timestamp_sec: float,

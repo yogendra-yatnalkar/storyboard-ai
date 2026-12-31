@@ -20,6 +20,7 @@ Key v2 upgrades:
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 from google.genai import types
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
 from core.config import StoryboardConfig
@@ -174,26 +176,52 @@ def _panel_position_label(idx: int, rows: int, cols: int) -> str:
     return f"row {row_idx}, col {col_idx}"
 
 
+def _extract_scene_description(scene_plan: Any) -> str:
+    """Extracts a rich scene summary from description, visual_setup, or title/synopsis."""
+    if isinstance(scene_plan, Mapping):
+        direct = str(
+            scene_plan.get("description") or scene_plan.get("visual_setup") or ""
+        ).strip()
+        if direct:
+            return direct
+        title_val = str(scene_plan.get("title") or "").strip()
+        synopsis_val = str(scene_plan.get("synopsis") or "").strip()
+    else:
+        direct = str(
+            getattr(scene_plan, "description", "")
+            or getattr(scene_plan, "visual_setup", "")
+            or ""
+        ).strip()
+        if direct:
+            return direct
+        title_val = str(getattr(scene_plan, "title", "") or "").strip()
+        synopsis_val = str(getattr(scene_plan, "synopsis", "") or "").strip()
+
+    if title_val and synopsis_val:
+        return f"{title_val}: {synopsis_val}"
+    return title_val or synopsis_val
+
+
 def _extract_panel_entries(
     scene_plan: Any,
     panel_count: int,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    """Normalizes a ``ScenePlan``, dict, or sequence of visual strings into panel dicts."""
+    """Normalizes a ``ScenePlan``, ``PlannedScene``, dict (``panels`` or ``subscenes``), or list."""
     scene_desc = ""
     raw_panels: List[Any] = []
 
-    if isinstance(scene_plan, dict):
-        scene_desc = str(scene_plan.get("description") or scene_plan.get("visual_setup") or "")
-        raw_panels = list(scene_plan.get("panels") or [])
+    if isinstance(scene_plan, Mapping):
+        scene_desc = _extract_scene_description(scene_plan)
+        raw_panels = list(scene_plan.get("panels") or scene_plan.get("subscenes") or [])
     elif isinstance(scene_plan, (list, tuple)):
         raw_panels = list(scene_plan)
     else:
-        scene_desc = str(
-            getattr(scene_plan, "description", "")
-            or getattr(scene_plan, "visual_setup", "")
-            or ""
+        scene_desc = _extract_scene_description(scene_plan)
+        raw_panels = list(
+            getattr(scene_plan, "panels", None)
+            or getattr(scene_plan, "subscenes", None)
+            or []
         )
-        raw_panels = list(getattr(scene_plan, "panels", None) or [])
 
     normalized: List[Dict[str, Any]] = []
     for idx in range(panel_count):
@@ -201,13 +229,14 @@ def _extract_panel_entries(
             item = raw_panels[idx]
             if isinstance(item, str):
                 normalized.append({"panel_number": idx + 1, "visual_description": item})
-            elif isinstance(item, dict):
+            elif isinstance(item, Mapping):
                 normalized.append(
                     {
                         "panel_number": idx + 1,
                         "visual_description": str(
                             item.get("visual_description")
                             or item.get("description")
+                            or item.get("narration")
                             or f"Sequential whiteboard story beat {idx + 1}"
                         ),
                         "selective_color_focus": item.get("selective_color_focus"),
@@ -220,6 +249,8 @@ def _extract_panel_entries(
                         "panel_number": idx + 1,
                         "visual_description": str(
                             getattr(item, "visual_description", "")
+                            or getattr(item, "description", "")
+                            or getattr(item, "narration", "")
                             or f"Sequential whiteboard story beat {idx + 1}"
                         ),
                         "selective_color_focus": getattr(item, "selective_color_focus", None),
@@ -397,6 +428,141 @@ def build_grid_prompt(
     )
 
 
+DEFAULT_REFERENCE_MAX_DIM = 1024
+
+
+def _load_and_normalize_reference_png_bytes(
+    image_path: str,
+    max_dim: int = DEFAULT_REFERENCE_MAX_DIM,
+) -> Optional[bytes]:
+    """Opens any reference image via Pillow and emits clean RGB PNG bytes on #FFFFFF.
+
+    Handles ``.webp``, ``RGBA``, ``LA``, palette (``P``), ``CMYK``, grayscale,
+    EXIF-rotated, and oversized images safely. Corrupt, empty, or unreadable
+    files are logged and skipped (returning ``None``) so Nano Banana never crashes.
+    """
+    if not image_path or not os.path.isfile(image_path):
+        logger.warning(
+            "[GridPanelTool] Reference image not found; skipping: '%s'", image_path
+        )
+        return None
+
+    eff_max_dim = max(16, int(max_dim))
+    try:
+        with Image.open(image_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            img.load()
+
+            if img.mode == "P":
+                img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+
+            has_alpha = img.mode in ("RGBA", "LA", "PA") or (
+                img.mode == "RGB" and "transparency" in img.info
+            )
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                white_bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                white_bg.paste(rgba, mask=rgba.split()[3])
+                rgb_img = white_bg
+            elif img.mode != "RGB":
+                rgb_img = img.convert("RGB")
+            else:
+                rgb_img = img.copy()
+
+            width, height = rgb_img.size
+            if width <= 0 or height <= 0:
+                logger.warning(
+                    "[GridPanelTool] Reference image has empty dimensions (%dx%d): '%s'",
+                    width,
+                    height,
+                    image_path,
+                )
+                return None
+
+            longest_edge = max(width, height)
+            if longest_edge > eff_max_dim:
+                scale = eff_max_dim / float(longest_edge)
+                new_w = max(1, int(round(width * scale)))
+                new_h = max(1, int(round(height * scale)))
+                rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
+            rgb_img.save(buf, format="PNG")
+            return buf.getvalue()
+    except (OSError, ValueError, SyntaxError, UnidentifiedImageError, MemoryError) as exc:
+        logger.warning(
+            "[GridPanelTool] Skipping unreadable/corrupt reference image '%s': %s",
+            image_path,
+            exc,
+        )
+        return None
+
+
+def _prepare_reference_image_part(
+    path: str,
+    max_dim: int = DEFAULT_REFERENCE_MAX_DIM,
+) -> Optional[types.Part]:
+    """Converts any valid reference image into a clean RGB ``image/png`` GenAI ``Part``."""
+    png_bytes = _load_and_normalize_reference_png_bytes(path, max_dim=max_dim)
+    if not png_bytes:
+        return None
+    return types.Part.from_bytes(data=png_bytes, mime_type="image/png")
+
+
+def normalize_reference_image_to_png(
+    image_path: str,
+    output_dir: Optional[str] = None,
+    max_dim: int = DEFAULT_REFERENCE_MAX_DIM,
+    run_context: Optional[RunContext] = None,
+) -> Optional[str]:
+    """Normalizes any WebP/RGBA/LA/P/CMYK reference image into a clean RGB PNG file.
+
+    Transparency is composited onto pure ``#FFFFFF``, dimensions are capped
+    proportionally to ``<= max_dim``, and corrupt/unreadable files return ``None``
+    cleanly without raising.
+    """
+    png_bytes = _load_and_normalize_reference_png_bytes(image_path, max_dim=max_dim)
+    if not png_bytes:
+        return None
+    target_dir = _resolve_slice_output_dir(output_dir=output_dir, run_context=run_context)
+    out_path = os.path.abspath(
+        os.path.join(target_dir, f"ref_norm_{uuid.uuid4().hex[:8]}.png")
+    )
+    with open(out_path, "wb") as handle:
+        handle.write(png_bytes)
+    return out_path
+
+
+def _normalize_reference_paths_for_grid(
+    reference_image_paths: Optional[Sequence[str]],
+    output_dir: Optional[str],
+    run_context: Optional[RunContext],
+    max_dim: int = DEFAULT_REFERENCE_MAX_DIM,
+) -> List[str]:
+    """Normalizes grid reference paths via ``_prepare_reference_image_part`` to clean RGB PNGs."""
+    if not reference_image_paths:
+        return []
+    target_dir = _resolve_slice_output_dir(output_dir=output_dir, run_context=run_context)
+    normalized_paths: List[str] = []
+    for ref_path in reference_image_paths:
+        if not ref_path:
+            continue
+        part = _prepare_reference_image_part(ref_path, max_dim=max_dim)
+        if part is None:
+            continue
+        inline_data = getattr(part, "inline_data", None)
+        png_bytes = getattr(inline_data, "data", None) if inline_data is not None else None
+        if not png_bytes:
+            continue
+        out_path = os.path.abspath(
+            os.path.join(target_dir, f"ref_norm_{uuid.uuid4().hex[:8]}.png")
+        )
+        with open(out_path, "wb") as handle:
+            handle.write(bytes(png_bytes))
+        normalized_paths.append(out_path)
+    return normalized_paths
+
+
 def generate_storyboard_grid(
     scene_plan: Any,
     reference_image_paths: Optional[Sequence[str]] = None,
@@ -417,9 +583,16 @@ def generate_storyboard_grid(
     eff_rows, eff_cols = resolve_grid_layout(
         layout=layout, rows=rows, cols=cols, config=config
     )
+    normalized_refs = _normalize_reference_paths_for_grid(
+        reference_image_paths=reference_image_paths,
+        output_dir=output_dir,
+        run_context=run_context,
+    )
+    effective_refs: Optional[List[str]] = normalized_refs if normalized_refs else None
+
     grid_prompt = build_grid_prompt(
         scene_plan=scene_plan,
-        reference_image_paths=reference_image_paths,
+        reference_image_paths=effective_refs,
         rows=eff_rows,
         cols=eff_cols,
         selective_colors=selective_colors,
@@ -428,9 +601,12 @@ def generate_storyboard_grid(
         config=config,
     )
     scene_num = (
-        scene_plan.get("scene_number")
-        if isinstance(scene_plan, dict)
-        else getattr(scene_plan, "scene_number", None)
+        scene_plan.get("scene_number") or scene_plan.get("part_number")
+        if isinstance(scene_plan, Mapping)
+        else (
+            getattr(scene_plan, "scene_number", None)
+            or getattr(scene_plan, "part_number", None)
+        )
     )
     eff_scene_id = scene_id or (f"scene_{scene_num}" if scene_num is not None else None)
     prefix = f"grid_{eff_cols}x{eff_rows}"
@@ -438,14 +614,15 @@ def generate_storyboard_grid(
         prefix = f"scene_{scene_num}_{prefix}"
 
     logger.info(
-        "[GridPanelTool] Generating %dx%d storyboard grid (scene=%s)...",
+        "[GridPanelTool] Generating %dx%d storyboard grid (scene=%s, normalized_refs=%d)...",
         eff_cols,
         eff_rows,
         eff_scene_id or "custom",
+        len(normalized_refs),
     )
     result = generate_image(
         prompt=grid_prompt,
-        reference_image_paths=reference_image_paths,
+        reference_image_paths=effective_refs,
         image_size=image_size,
         output_dir=output_dir,
         filename_prefix=prefix,
@@ -1208,6 +1385,7 @@ def has_grid_blocker(has_grid_artifacts: bool, overall_score: int) -> bool:
 
 
 __all__ = [
+    "DEFAULT_REFERENCE_MAX_DIM",
     "DEFAULT_SELECTIVE_COLORS",
     "GridQualityReport",
     "LAYOUT_PRESETS",
@@ -1218,6 +1396,7 @@ __all__ = [
     "generate_storyboard_grid_2x2",
     "generate_storyboard_grid_3x2",
     "lift_near_white_paper_floor",
+    "normalize_reference_image_to_png",
     "resolve_grid_layout",
     "slice_2x2_grid_into_panels",
     "slice_3x2_grid_into_panels",

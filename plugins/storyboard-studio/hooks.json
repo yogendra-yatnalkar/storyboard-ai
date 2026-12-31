@@ -1,0 +1,16 @@
+{
+  "storyboard-media-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*(sb_generate_grid|sb_generate_omni_motion|sb_tts_and_align_scene|sb_assemble_master|sb_translate_video).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/pre_media_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -28,6 +28,7 @@ Provides:
 
 from __future__ import annotations
 
+import colorsys
 import logging
 import os
 import re
@@ -129,6 +130,61 @@ def srt_time_to_ass_time(hours: int, minutes: int, seconds: int, millis: int) ->
     total_mins, secs = divmod(total_secs, 60)
     hrs, mins = divmod(total_mins, 60)
     return f"{hrs}:{mins:02d}:{secs:02d}.{centis:02d}"
+
+
+def _srgb_perceived_luminance(red: float, green: float, blue: float) -> float:
+    """Return sRGB perceived luminance in ``[0.0, 1.0]``."""
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _ensure_dark_bg_readable_hex(
+    hex_color: Optional[str],
+    min_luminance: float = 0.42,
+    default_hex: str = "#E68A00",
+) -> str:
+    """Ensure ``hex_color`` has crisp WCAG-AAA readability on a black subtitle box.
+
+    - Already-bright colors (e.g. ``#F59E0B``, ``#E68A00``) whose perceived
+      luminance is ``>= min_luminance`` are returned unchanged.
+    - Dark saturated colors (e.g. Sovereign Cobalt ``#1D4ED8``, dark crimson
+      ``#8B0000``) have their HLS lightness lifted cleanly while preserving hue
+      so active word-pop highlights stay vibrant and legible (> 7:1 on black).
+    """
+    raw = (hex_color or "").strip()
+    match = _HEX_COLOR_RE.match(raw)
+    if match is None:
+        match = _HEX_COLOR_RE.match((default_hex or "#E68A00").strip())
+    hex_digits = match.group(1) if match is not None else "E68A00"
+    if len(hex_digits) == 3:
+        hex_digits = "".join(ch * 2 for ch in hex_digits)
+
+    red = int(hex_digits[0:2], 16) / 255.0
+    green = int(hex_digits[2:4], 16) / 255.0
+    blue = int(hex_digits[4:6], 16) / 255.0
+    if _srgb_perceived_luminance(red, green, blue) >= min_luminance:
+        return f"#{hex_digits.upper()}"
+
+    hue, lightness, sat = colorsys.rgb_to_hls(red, green, blue)
+    adj_sat = min(0.95, max(sat, 0.80)) if sat > 0.05 else sat
+    target_lum = max(min_luminance, 0.60)
+    low_l, high_l = lightness, 0.96
+    for _ in range(24):
+        mid_l = 0.5 * (low_l + high_l)
+        cand_r, cand_g, cand_b = colorsys.hls_to_rgb(hue, mid_l, adj_sat)
+        if _srgb_perceived_luminance(cand_r, cand_g, cand_b) < target_lum:
+            low_l = mid_l
+        else:
+            high_l = mid_l
+
+    out_r, out_g, out_b = colorsys.hls_to_rgb(hue, high_l, adj_sat)
+    return (
+        f"#{int(round(out_r * 255)):02X}"
+        f"{int(round(out_g * 255)):02X}"
+        f"{int(round(out_b * 255)):02X}"
+    )
+
+
+ensure_dark_bg_readable_hex = _ensure_dark_bg_readable_hex
 
 
 def hex_to_ass_bgr(hex_color: Optional[str], default_hex: str = "#E68A00") -> str:
@@ -294,7 +350,8 @@ def convert_transcript_to_word_pop_ass(
     """
     eff_lang = normalize_language_name(language or transcript_doc.language, default_language="english")
     eff_font = font_name or select_subtitle_font(eff_lang)
-    ass_accent = hex_to_ass_bgr(accent_hex, default_hex="#E68A00")
+    readable_accent = _ensure_dark_bg_readable_hex(accent_hex, default_hex="#E68A00")
+    ass_accent = hex_to_ass_bgr(readable_accent, default_hex="#E68A00")
 
     dialogues: List[str] = []
     if transcript_doc.words:
@@ -1835,6 +1892,7 @@ __all__ = [
     "convert_srt_to_ass",
     "convert_transcript_to_word_pop_ass",
     "create_whiteboard_animation_tool_fn",
+    "ensure_dark_bg_readable_hex",
     "generate_video_veo_tool_fn",
     "hex_to_ass_bgr",
     "master_narration_audio",

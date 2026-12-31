@@ -2,9 +2,11 @@
 Client-Optimized SAM 3 Segmentation Tool (Zero sam3-hosting/ Changes, Zero OpenCV Hacks).
 
 Optimizations implemented strictly on the client side:
-1. Prompts ``gemini-4-helium`` (``thinking_level="medium"``) Vision for 3 to 5
-   COARSE, non-overlapping semantic drawing groups (eliminating 10+ fragmented
-   overlapping requests per panel).
+1. Prompts ``gemini-4-helium`` (``thinking_level="minimal"``, ``max_output_tokens=512``,
+   ``response_mime_type="application/json"``) Vision for 3 to 5 COARSE,
+   non-overlapping semantic drawing groups (eliminating 10+ fragmented
+   overlapping requests per panel while keeping grouping LLM cost minimal and
+   ensuring thinking tokens never starve JSON output).
 2. Resizes panel images in memory to max 768px width and encodes as JPEG q=85
    before POSTing to the existing SAM 3 ``/predict`` endpoint (``draw_animation``
    scales returned masks cleanly back to panel dimensions).
@@ -34,7 +36,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import requests
 from PIL import Image
@@ -48,7 +50,8 @@ from . import utils
 logger = logging.getLogger(__name__)
 
 DEFAULT_VISION_MODEL = "gemini-4-helium"
-DEFAULT_VISION_THINKING = "medium"
+DEFAULT_VISION_THINKING = "minimal"
+DEFAULT_GROUP_MAX_OUTPUT_TOKENS = 512
 DEFAULT_MAX_UPLOAD_WIDTH = 768
 DEFAULT_JPEG_QUALITY = 85
 DEFAULT_TOKEN_CACHE_MINUTES = 45
@@ -235,6 +238,7 @@ def get_sam_session() -> requests.Session:
 def _resolve_sam_settings(
     explicit_enable: Optional[bool],
     explicit_url: Optional[str],
+    config: Any = None,
 ) -> Tuple[bool, str, int, int, int, int, int, int, float, int]:
     """Resolves SAM settings including ``max_concurrency``, ``timeout_seconds``, and token TTL."""
     enabled = True
@@ -250,9 +254,11 @@ def _resolve_sam_settings(
 
     sam_cfg_loaded = False
     try:
-        from core.run_context import get_current_config
+        cfg = config
+        if cfg is None:
+            from core.run_context import get_current_config
 
-        cfg = get_current_config()
+            cfg = get_current_config()
         sam_cfg = getattr(cfg, "sam", None)
         if sam_cfg is not None:
             sam_cfg_loaded = True
@@ -302,9 +308,14 @@ def _resolve_sam_settings(
 
 
 def _resolve_vision_model_and_config() -> Tuple[str, types.GenerateContentConfig]:
-    """Resolves ``gemini-4-helium`` (medium) via active RunContext/core config & registry."""
+    """Resolves ``sam3_group_identifier`` config pinned to minimal thinking & 512 tokens.
+
+    Always pins ``thinking_level="minimal"``, ``max_output_tokens=512``, and
+    ``response_mime_type="application/json"`` regardless of higher-tier
+    ``vision_qa_thinking_level`` settings so thinking tokens never starve the
+    coarse 3-5 group JSON payload while keeping grouping cost under $0.002/panel.
+    """
     model_name = DEFAULT_VISION_MODEL
-    thinking_level = DEFAULT_VISION_THINKING
 
     try:
         from core.run_context import get_current_config
@@ -317,11 +328,6 @@ def _resolve_vision_model_and_config() -> Tuple[str, types.GenerateContentConfig
                 or getattr(models_cfg, "subagent", None)
                 or model_name
             )
-            thinking_level = (
-                getattr(models_cfg, "vision_qa_thinking_level", None)
-                or getattr(models_cfg, "subagent_thinking_level", None)
-                or thinking_level
-            )
     except Exception:  # pylint: disable=broad-exception-caught
         pass
 
@@ -330,7 +336,8 @@ def _resolve_vision_model_and_config() -> Tuple[str, types.GenerateContentConfig
 
         return model_name, get_model_registry().build_generate_content_config(
             model_id=model_name,
-            thinking_level=thinking_level,
+            thinking_level=DEFAULT_VISION_THINKING,
+            max_output_tokens=DEFAULT_GROUP_MAX_OUTPUT_TOKENS,
             response_mime_type="application/json",
         )
     except Exception:  # pylint: disable=broad-exception-caught
@@ -338,7 +345,8 @@ def _resolve_vision_model_and_config() -> Tuple[str, types.GenerateContentConfig
 
     return model_name, types.GenerateContentConfig(
         response_mime_type="application/json",
-        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        max_output_tokens=DEFAULT_GROUP_MAX_OUTPUT_TOKENS,
+        thinking_config=types.ThinkingConfig(thinking_level=DEFAULT_VISION_THINKING),
     )
 
 
@@ -383,7 +391,12 @@ def _record_vision_usage(usage_metadata: Any, model_name: str) -> None:
         pass
 
 
-def _record_sam_gpu_seconds(gpu_seconds: float, prompt_count: int) -> None:
+def _record_sam_gpu_seconds(
+    gpu_seconds: float,
+    prompt_count: int,
+    scene_id: Optional[str] = None,
+    subscene_id: Optional[str] = None,
+) -> None:
     """Records exact Cloud Run GPU wall-clock seconds into active RunCostLedger."""
     if gpu_seconds <= 0.0:
         return
@@ -396,6 +409,8 @@ def _record_sam_gpu_seconds(gpu_seconds: float, prompt_count: int) -> None:
                 gpu_seconds=gpu_seconds,
                 calls=prompt_count,
                 agent_name="sam3_segmentation",
+                scene_id=scene_id,
+                subscene_id=subscene_id,
             )
     except Exception:  # pylint: disable=broad-exception-caught
         pass
@@ -470,7 +485,7 @@ def identify_coarse_drawing_groups(
     min_groups: int = MIN_COARSE_GROUPS,
     max_groups: int = MAX_COARSE_GROUPS,
 ) -> List[str]:
-    """Prompts ``gemini-4-helium`` (medium) for 3-5 COARSE non-overlapping drawing groups."""
+    """Prompts ``gemini-4-helium`` (minimal thinking, 512 max tokens) for 3-5 COARSE drawing groups."""
     active_client = client if client is not None else utils.client
     if active_client is None:
         return ["main subject"]
@@ -607,8 +622,15 @@ def segment_panel(
     timeout: Optional[float] = None,
     semaphore: Optional[threading.Semaphore] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    semantic_groups: Optional[Sequence[str]] = None,
+    config: Any = None,
+    scene_id: Optional[str] = None,
+    subscene_id: Optional[str] = None,
 ) -> SegmentationResult:
     """Segments a panel into 3-5 coarse drawing groups via Cloud Run SAM 3.
+
+    When ``semantic_groups`` is provided by the caller (e.g., AGY-native vision),
+    skips the ``sam3_group_identifier`` LLM call completely ($0.00 LLM spend).
 
     Returns ``SegmentationResult(status="disabled" | "unreachable", json_path=None)``
     when SAM is disabled or offline so ``draw_animation`` executes its clean native
@@ -628,6 +650,7 @@ def segment_panel(
     ) = _resolve_sam_settings(
         explicit_enable=enable_sam,
         explicit_url=sam_api_url,
+        config=config,
     )
     effective_timeout = float(timeout) if timeout is not None else cfg_timeout_seconds
     token_ttl_override = None if token_cache is not None else float(token_cache_minutes * 60)
@@ -664,14 +687,18 @@ def segment_panel(
             error=f"Failed preparing upload JPEG: {exc}",
         )
 
-    # 2. Identify 3-5 COARSE semantic drawing groups via gemini-4-helium (medium)
-    groups = identify_coarse_drawing_groups(
-        image_path,
-        jpeg_bytes=jpeg_bytes,
-        client=client,
-        min_groups=min_groups,
-        max_groups=max_groups,
-    )
+    # 2. Use caller-supplied semantic groups (ZERO LLM calls!) or identify via Vision
+    if semantic_groups is not None:
+        capped_limit = max(1, min(MAX_COARSE_GROUPS, max_groups))
+        groups = _normalize_coarse_groups(list(semantic_groups), max_groups=capped_limit)
+    else:
+        groups = identify_coarse_drawing_groups(
+            image_path,
+            jpeg_bytes=jpeg_bytes,
+            client=client,
+            min_groups=min_groups,
+            max_groups=max_groups,
+        )
 
     # 3. Acquire cached Cloud Run Identity Token (honors cfg.sam.token_cache_minutes)
     cache = token_cache or _DEFAULT_TOKEN_CACHE
@@ -782,7 +809,12 @@ def segment_panel(
         )
 
     # Record exact Cloud Run GPU wall-clock seconds only when endpoint actually ran
-    _record_sam_gpu_seconds(gpu_wall_seconds, prompt_count=len(groups))
+    _record_sam_gpu_seconds(
+        gpu_wall_seconds,
+        prompt_count=len(groups),
+        scene_id=scene_id,
+        subscene_id=subscene_id,
+    )
 
     # Preserve group order in output dictionary
     ordered_segs = {grp: segmentations[grp] for grp in groups if grp in segmentations}
@@ -819,6 +851,93 @@ def segment_panel(
         original_size=orig_size,
         token_cache_hit=cache_hit,
     )
+
+
+def segment_panel_with_groups(
+    image_path: str,
+    semantic_groups: Sequence[str],
+    output_dir: Optional[str] = None,
+    config: Any = None,
+    scene_id: Optional[str] = None,
+    subscene_id: Optional[str] = None,
+    session: Optional[requests.Session] = None,
+    token_cache: Optional[CloudRunTokenCache] = None,
+    token_fetcher: Optional[Callable[[str], Optional[str]]] = None,
+    timeout: Optional[float] = None,
+    semaphore: Optional[threading.Semaphore] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """Runs Cloud Run SAM 3 with caller/AGY-supplied groups (ZERO LLM calls) + RGBA cutouts.
+
+    Caps ``semantic_groups`` strictly to 1..5 non-overlapping labels, POSTs directly
+    to the configured Cloud Run SAM 3 ``/predict`` endpoint, extracts DSU-merged RGBA
+    cutouts via ``tools.canvas_animator.extract_sam_rgba_layers``, and writes
+    ``seg_metadata.json`` inside ``output_dir`` so downstream hand-draw and
+    ``window.SB.*`` Canvas 2D animators can consume the layers immediately.
+    """
+    cleaned_groups = _normalize_coarse_groups(
+        list(semantic_groups),
+        max_groups=MAX_COARSE_GROUPS,
+    )
+    out_dir = _resolve_work_dir(output_dir)
+
+    seg_result = segment_panel(
+        image_path=image_path,
+        output_dir=out_dir,
+        config=config,
+        semantic_groups=cleaned_groups,
+        scene_id=scene_id,
+        subscene_id=subscene_id,
+        session=session,
+        token_cache=token_cache,
+        token_fetcher=token_fetcher,
+        timeout=timeout,
+        semaphore=semaphore,
+        sleep_fn=sleep_fn,
+    )
+
+    extracted_layers: List[Dict[str, Any]] = []
+    backdrop_path: Optional[str] = None
+    layers_mode = "single_layer"
+    if image_path and os.path.isfile(image_path):
+        try:
+            from tools.canvas_animator import extract_sam_rgba_layers
+
+            extracted = extract_sam_rgba_layers(
+                panel_image_path=image_path,
+                segmentation_json_path=seg_result.json_path,
+                work_dir=out_dir,
+            )
+            extracted_layers = [layer.model_dump() for layer in extracted.layers]
+            backdrop_path = extracted.backdrop_path
+            layers_mode = extracted.mode
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning("RGBA cutout extraction failed for '%s': %s", image_path, exc)
+
+    metadata_path = os.path.abspath(os.path.join(out_dir, "seg_metadata.json"))
+    payload: Dict[str, Any] = {
+        "status": seg_result.status,
+        "image_path": os.path.abspath(image_path) if image_path else "",
+        "groups": seg_result.groups or cleaned_groups,
+        "segmentation_json_path": seg_result.json_path,
+        "seg_metadata_path": metadata_path,
+        "backdrop_path": backdrop_path,
+        "layers_mode": layers_mode,
+        "layers": extracted_layers,
+        "masks_count": seg_result.masks_count,
+        "gpu_wall_seconds": seg_result.gpu_wall_seconds,
+        "upload_size": list(seg_result.upload_size) if seg_result.upload_size else None,
+        "original_size": list(seg_result.original_size) if seg_result.original_size else None,
+        "token_cache_hit": seg_result.token_cache_hit,
+        "scene_id": scene_id,
+        "subscene_id": subscene_id,
+        "error": seg_result.error,
+    }
+
+    with open(metadata_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+
+    return payload
 
 
 def segmentation_tool_fn(

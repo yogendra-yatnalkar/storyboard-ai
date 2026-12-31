@@ -13,6 +13,8 @@
   let activeClarifyingQuestions = [];
   let stagedUploadSessionId = null;
   let stagedUploadedFiles = [];
+  let agyHarnessAvailable = false;
+  let selectedHarness = 'adk';
 
   // DOM Elements
   const promptInput = document.getElementById('prompt-input');
@@ -21,25 +23,57 @@
   const systemBadge = document.getElementById('system-badge');
   const systemStatusText = document.getElementById('system-status-text');
 
-  // Ingestion & Config Overrides
+  // Dual Asset Input (Primary Upload + Secondary Local Folder)
+  const assetTabUpload = document.getElementById('asset-tab-upload');
+  const assetTabFolder = document.getElementById('asset-tab-folder');
+  const assetPaneUpload = document.getElementById('asset-pane-upload');
+  const assetPaneFolder = document.getElementById('asset-pane-folder');
+  const uploadCountBadge = document.getElementById('upload-count-badge');
+  const folderCountBadge = document.getElementById('folder-count-badge');
+  const uploadDropzone = document.getElementById('upload-dropzone');
+  const uploadProgressWrap = document.getElementById('upload-progress-wrap');
+  const uploadProgressBar = document.getElementById('upload-progress-bar');
+  const btnClearUploads = document.getElementById('btn-clear-uploads');
+
   const assetFileInput = document.getElementById('asset-file-input');
   const btnChooseFiles = document.getElementById('btn-choose-files');
   const uploadStatusText = document.getElementById('upload-status-text');
   const uploadedFilesList = document.getElementById('uploaded-files-list');
   const inputFolderPath = document.getElementById('input-folder-path');
+  const btnScanFolder = document.getElementById('btn-scan-folder');
+  const folderScanStatus = document.getElementById('folder-scan-status');
+  const folderScanPreview = document.getElementById('folder-scan-preview');
 
-  const overrideGridLayout = document.getElementById('override-grid-layout');
-  const overrideVideoGen = document.getElementById('override-video-gen');
+  // RV6 Creator Controls
+  const sfxLibraryBadge = document.getElementById('sfx-library-badge');
+  const overrideVideoScope = document.getElementById('override-video-scope');
+  const overrideHeroRes = document.getElementById('override-hero-res');
   const overrideVideoRes = document.getElementById('override-video-res');
+  const overrideGridLayout = document.getElementById('override-grid-layout');
+  const overrideMaxBudget = document.getElementById('override-max-budget');
+  const overrideVideoGen = document.getElementById('override-video-gen');
   const overrideLiveliness = document.getElementById('override-liveliness');
+  const overrideDualVoice = document.getElementById('override-dual-voice');
+  const overrideProceduralMusic = document.getElementById('override-procedural-music');
+  const overrideSfxAmbient = document.getElementById('override-sfx-ambient');
+  const overrideIntroOutro = document.getElementById('override-intro-outro');
   const overrideBatchApi = document.getElementById('override-batch-api');
   const overrideSam = document.getElementById('override-sam');
   const overrideBgm = document.getElementById('override-bgm');
+
+  // Auto-Detected AGY Harness Selector (Strictly hidden when AGY unavailable)
+  const harnessSelectorRow = document.getElementById('harness-selector-row');
+  const agyHarnessBadge = document.getElementById('agy-harness-badge');
+  const harnessOptAdk = document.getElementById('harness-opt-adk');
+  const harnessOptAgy = document.getElementById('harness-opt-agy');
+  const harnessRadioAdk = document.getElementById('harness-radio-adk');
+  const harnessRadioAgy = document.getElementById('harness-radio-agy');
 
   // Metadata Bar
   const metaBar = document.getElementById('run-meta-bar');
   const metaRunId = document.getElementById('meta-run-id');
   const metaFolderName = document.getElementById('meta-folder-name');
+  const metaAgyConv = document.getElementById('meta-agy-conv');
   const metaAssetCount = document.getElementById('meta-asset-count');
   const btnMetaCost = document.getElementById('btn-meta-cost');
 
@@ -145,8 +179,10 @@
   function init() {
     setupPromptChips();
     setupTabSwitching();
+    setupAssetSourceTabs();
     setupEventListeners();
     fetchConfig();
+    fetchSfxLibrary();
     populateTranslationRunOptions();
   }
 
@@ -159,44 +195,150 @@
       if (overrideGridLayout && ['2x2', '3x2', '3x3'].includes(data.grid_layout)) {
         overrideGridLayout.value = data.grid_layout;
       }
-      if (overrideVideoGen) {
-        overrideVideoGen.checked = data.enable_video_gen !== false;
-        overrideVideoRes.disabled = !overrideVideoGen.checked;
+      if (overrideVideoScope) {
+        const scope = data.video_scope || data.veo_scope || 'agent_selective';
+        if (['agent_selective', 'all_panels', 'none'].includes(scope)) {
+          overrideVideoScope.value = scope;
+        }
       }
-      if (overrideVideoRes && (data.video_resolution === '360p' || data.video_resolution === '720p')) {
-        overrideVideoRes.value = data.video_resolution;
+      if (overrideHeroRes && ['720p', '360p'].includes(data.hero_resolution)) {
+        overrideHeroRes.value = data.hero_resolution;
+      }
+      if (overrideVideoRes && ['360p', '720p'].includes(data.action_resolution || data.video_resolution)) {
+        overrideVideoRes.value = data.action_resolution || data.video_resolution;
+      }
+      if (overrideVideoGen) {
+        const enabled = data.enable_video_gen !== false && (data.video_scope !== 'none');
+        overrideVideoGen.checked = enabled;
+        syncVideoControlsEnabled(enabled);
       }
       if (overrideLiveliness) overrideLiveliness.checked = data.enable_liveliness !== false;
+      if (overrideDualVoice) overrideDualVoice.checked = data.enable_dual_voice !== false;
+      if (overrideProceduralMusic) overrideProceduralMusic.checked = data.enable_procedural_music !== false;
+      if (overrideSfxAmbient) {
+        overrideSfxAmbient.checked = (data.enable_sfx_library !== false) && (data.enable_ambient_bed !== false);
+      }
+      if (overrideIntroOutro) overrideIntroOutro.checked = data.enable_intro_outro !== false;
       if (overrideBatchApi) overrideBatchApi.checked = Boolean(data.batch_api_mode);
       if (overrideSam) overrideSam.checked = data.enable_sam !== false;
       if (overrideBgm) overrideBgm.checked = Boolean(data.enable_bgm);
+      if (overrideMaxBudget && data.max_run_usd !== undefined && data.max_run_usd !== null) {
+        overrideMaxBudget.value = Number(data.max_run_usd).toFixed(2);
+      }
 
+      applyAgyHarnessStatus(data.agy_harness);
       updateConfigPill(data);
     } catch (e) {
       console.warn('Could not fetch config:', e);
     }
   }
 
+  function applyAgyHarnessStatus(agyStatus) {
+    const isAvailable = Boolean(agyStatus && agyStatus.available === true);
+    agyHarnessAvailable = isAvailable;
+    if (!harnessSelectorRow) return;
+
+    if (isAvailable) {
+      harnessSelectorRow.style.display = 'block';
+      if (agyHarnessBadge) {
+        const ver = agyStatus.plugin_version ? ` v${agyStatus.plugin_version}` : '';
+        agyHarnessBadge.textContent = agyStatus.plugin_installed
+          ? `Antigravity Ready • storyboard-studio${ver}`
+          : 'Antigravity Ready ($0 LLM)';
+      }
+      syncSelectedHarnessUI(selectedHarness);
+    } else {
+      harnessSelectorRow.style.display = 'none';
+      selectedHarness = 'adk';
+      if (harnessRadioAdk) harnessRadioAdk.checked = true;
+      if (harnessRadioAgy) harnessRadioAgy.checked = false;
+      syncSelectedHarnessUI('adk');
+    }
+  }
+
+  function syncSelectedHarnessUI(harness) {
+    selectedHarness = (harness === 'agy' && agyHarnessAvailable) ? 'agy' : 'adk';
+    if (harnessOptAdk) harnessOptAdk.classList.toggle('active', selectedHarness === 'adk');
+    if (harnessOptAgy) harnessOptAgy.classList.toggle('active', selectedHarness === 'agy');
+    if (harnessRadioAdk) harnessRadioAdk.checked = (selectedHarness === 'adk');
+    if (harnessRadioAgy) harnessRadioAgy.checked = (selectedHarness === 'agy');
+  }
+
+  async function fetchSfxLibrary() {
+    if (!sfxLibraryBadge) return;
+    try {
+      const res = await fetch('/api/sfx-library');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.available && data.count > 0) {
+        sfxLibraryBadge.className = 'badge badge-completed';
+        sfxLibraryBadge.textContent = `🔊 ${data.count} Studio SFX Ready ($0.00)`;
+      } else {
+        sfxLibraryBadge.className = 'badge badge-idle';
+        sfxLibraryBadge.textContent = '🔊 Procedural SFX Auto-Generated ($0.00)';
+      }
+    } catch (e) {
+      sfxLibraryBadge.textContent = '🔊 Procedural SFX ($0.00)';
+    }
+  }
+
+  function syncVideoControlsEnabled(enabled) {
+    if (overrideHeroRes) overrideHeroRes.disabled = !enabled;
+    if (overrideVideoRes) overrideVideoRes.disabled = !enabled;
+  }
+
   function updateConfigPill(data) {
     const pill = document.getElementById('config-pill');
     if (!pill) return;
     const gridLayout = overrideGridLayout ? overrideGridLayout.value : ((data && data.grid_layout) || '2x2');
-    const vidOn = overrideVideoGen ? overrideVideoGen.checked : (data ? data.enable_video_gen !== false : true);
-    const vidRes = overrideVideoRes ? overrideVideoRes.value : ((data && data.video_resolution) || '360p');
-    const liveOn = overrideLiveliness ? overrideLiveliness.checked : (data ? data.enable_liveliness !== false : true);
-    const samOn = overrideSam ? overrideSam.checked : true;
+    const scope = overrideVideoScope ? overrideVideoScope.value : ((data && data.video_scope) || 'agent_selective');
+    const vidOn = overrideVideoGen ? overrideVideoGen.checked : (scope !== 'none');
+    const heroRes = overrideHeroRes ? overrideHeroRes.value : ((data && data.hero_resolution) || '720p');
+    const actRes = overrideVideoRes ? overrideVideoRes.value : ((data && data.action_resolution) || '360p');
+    const liveOn = overrideLiveliness ? overrideLiveliness.checked : true;
+    const dualVoiceOn = overrideDualVoice ? overrideDualVoice.checked : true;
+    const procMusicOn = overrideProceduralMusic ? overrideProceduralMusic.checked : true;
+    const sfxOn = overrideSfxAmbient ? overrideSfxAmbient.checked : true;
     const bgmOn = overrideBgm ? overrideBgm.checked : false;
     const batchOn = overrideBatchApi ? overrideBatchApi.checked : false;
+    const budgetVal = overrideMaxBudget ? parseFloat(overrideMaxBudget.value) : null;
+    const omniPct = Math.round(((data && typeof data.max_omni_ratio === 'number') ? data.max_omni_ratio : 0.12) * 100);
+
+    const motionLabel = !vidOn || scope === 'none'
+      ? 'Code Animation Only'
+      : (scope === 'all_panels' ? `All Panels (${heroRes}/${actRes})` : `Selective Hook-First (${heroRes}/${actRes}, <=${omniPct}%)`);
+
     const parts = [
       `${(data && data.output_width) || 1280}x${(data && data.output_height) || 720}`,
       `Grid: ${gridLayout}`,
-      `Video: ${vidOn ? 'ON (' + vidRes + ')' : 'OFF'}`,
-      `Canvas 2D: ${liveOn ? 'ON' : 'OFF'}`,
-      `SAM 3: ${samOn ? 'ON' : 'OFF'}`,
+      motionLabel,
+      `Liveliness: ${liveOn ? 'ON' : 'OFF'}`,
+      `Dual-Voice: ${dualVoiceOn ? 'ON' : 'OFF'}`,
+      `Code Music: ${procMusicOn ? 'ON' : 'OFF'}`,
+      `SFX: ${sfxOn ? 'ON' : 'OFF'}`,
     ];
-    if (bgmOn) parts.push('BGM: ON');
+    if (agyHarnessAvailable && selectedHarness === 'agy') {
+      parts.unshift('Harness: AGY ($0 LLM)');
+    }
+    if (bgmOn) parts.push('Lyria BGM: ON');
     if (batchOn) parts.push('Batch: ON');
+    if (budgetVal && !Number.isNaN(budgetVal)) parts.push(`Cap: $${budgetVal.toFixed(2)}`);
     pill.textContent = parts.join(' | ');
+  }
+
+  function setupAssetSourceTabs() {
+    if (!assetTabUpload || !assetTabFolder) return;
+    const switchSource = (source) => {
+      const isUpload = source === 'upload';
+      assetTabUpload.classList.toggle('active', isUpload);
+      assetTabUpload.setAttribute('aria-selected', String(isUpload));
+      assetTabFolder.classList.toggle('active', !isUpload);
+      assetTabFolder.setAttribute('aria-selected', String(!isUpload));
+      if (assetPaneUpload) assetPaneUpload.style.display = isUpload ? 'block' : 'none';
+      if (assetPaneFolder) assetPaneFolder.style.display = isUpload ? 'none' : 'block';
+    };
+    assetTabUpload.addEventListener('click', () => switchSource('upload'));
+    assetTabFolder.addEventListener('click', () => switchSource('folder'));
   }
 
   function setupPromptChips() {
@@ -235,19 +377,108 @@
     btnCancelRun.addEventListener('click', handleCancelRun);
     btnClearLogs.addEventListener('click', () => { terminalLogs.innerHTML = ''; });
 
-    // Multi-file upload
-    btnChooseFiles.addEventListener('click', () => assetFileInput.click());
-    assetFileInput.addEventListener('change', handleFileUpload);
+    // Multi-file upload + Drag & Drop
+    btnChooseFiles.addEventListener('click', (e) => {
+      e.stopPropagation();
+      assetFileInput.click();
+    });
+    if (uploadDropzone) {
+      uploadDropzone.addEventListener('click', () => assetFileInput.click());
+      uploadDropzone.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          assetFileInput.click();
+        }
+      });
+      ['dragenter', 'dragover'].forEach(evName => {
+        uploadDropzone.addEventListener(evName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          uploadDropzone.classList.add('drag-over');
+        });
+      });
+      ['dragleave', 'drop'].forEach(evName => {
+        uploadDropzone.addEventListener(evName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          uploadDropzone.classList.remove('drag-over');
+        });
+      });
+      uploadDropzone.addEventListener('drop', (e) => {
+        const dropped = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+        if (dropped.length) uploadFileList(dropped);
+      });
+    }
+    assetFileInput.addEventListener('change', (e) => {
+      const picked = Array.from(e.target.files || []);
+      if (picked.length) uploadFileList(picked);
+    });
+    if (btnClearUploads) {
+      btnClearUploads.addEventListener('click', () => {
+        stagedUploadedFiles = [];
+        stagedUploadSessionId = null;
+        renderUploadedFileChips();
+        uploadStatusText.textContent = 'No files attached';
+      });
+    }
 
-    // Config override interactions
-    if (overrideVideoGen) {
-      overrideVideoGen.addEventListener('change', () => {
-        overrideVideoRes.disabled = !overrideVideoGen.checked;
+    // Local folder scan preview (Localhost tab)
+    if (btnScanFolder) {
+      btnScanFolder.addEventListener('click', handleScanLocalFolder);
+    }
+
+    // Auto-detected AGY Harness Selector radios
+    [harnessRadioAdk, harnessRadioAgy].forEach(radio => {
+      if (radio) {
+        radio.addEventListener('change', () => {
+          if (radio.checked) {
+            syncSelectedHarnessUI(radio.value);
+            updateConfigPill();
+          }
+        });
+      }
+    });
+
+    // RV4 Config override interactions
+    if (overrideVideoScope) {
+      overrideVideoScope.addEventListener('change', () => {
+        const enabled = overrideVideoScope.value !== 'none';
+        if (overrideVideoGen) overrideVideoGen.checked = enabled;
+        syncVideoControlsEnabled(enabled);
         updateConfigPill();
       });
     }
-    [overrideGridLayout, overrideVideoRes, overrideLiveliness, overrideBatchApi, overrideSam, overrideBgm].forEach(el => {
-      if (el) el.addEventListener('change', () => updateConfigPill());
+    if (overrideVideoGen) {
+      overrideVideoGen.addEventListener('change', () => {
+        const enabled = overrideVideoGen.checked;
+        if (overrideVideoScope) {
+          if (!enabled) overrideVideoScope.value = 'none';
+          else if (overrideVideoScope.value === 'none') overrideVideoScope.value = 'agent_selective';
+        }
+        syncVideoControlsEnabled(enabled);
+        updateConfigPill();
+      });
+    }
+    [
+      overrideGridLayout,
+      overrideHeroRes,
+      overrideVideoRes,
+      overrideLiveliness,
+      overrideDualVoice,
+      overrideProceduralMusic,
+      overrideSfxAmbient,
+      overrideIntroOutro,
+      overrideBatchApi,
+      overrideSam,
+      overrideBgm,
+      overrideMaxBudget,
+    ].forEach(el => {
+      if (el) {
+        el.addEventListener('change', () => updateConfigPill());
+        if (el.tagName === 'INPUT' && el.type === 'number') {
+          el.addEventListener('input', () => updateConfigPill());
+        }
+      }
     });
 
     // Cost Breakdown Drawer
@@ -281,15 +512,25 @@
   }
 
   // -------------------------------------------------------------------------
-  // Multi-File Upload
+  // Dual Asset Input: Multi-File Upload & Local Folder Scanner
   // -------------------------------------------------------------------------
-  async function handleFileUpload(e) {
-    const files = Array.from(e.target.files || []);
-    if (!files.length) return;
+  function formatBytes(bytes) {
+    const val = Number(bytes || 0);
+    if (val < 1024) return `${val} B`;
+    if (val < 1024 * 1024) return `${(val / 1024).toFixed(1)} KB`;
+    return `${(val / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  async function uploadFileList(files) {
+    if (!files || !files.length) return;
 
     const formData = new FormData();
     files.forEach(f => formData.append('files', f));
     uploadStatusText.textContent = `Uploading ${files.length} file(s)...`;
+    if (uploadProgressWrap && uploadProgressBar) {
+      uploadProgressWrap.style.display = 'block';
+      uploadProgressBar.style.width = '45%';
+    }
 
     try {
       const res = await fetch('/api/uploads', {
@@ -299,36 +540,119 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Upload failed.');
 
+      if (uploadProgressBar) uploadProgressBar.style.width = '100%';
       stagedUploadSessionId = data.upload_session_id;
       stagedUploadedFiles = stagedUploadedFiles.concat(data.files || []);
       renderUploadedFileChips();
-      uploadStatusText.textContent = `${stagedUploadedFiles.length} file(s) ready`;
+      uploadStatusText.textContent = `${stagedUploadedFiles.length} file(s) ready for ingestion`;
       appendLog(`Uploaded ${data.files.length} asset file(s) for ingestion.`, 'User', 'success');
     } catch (err) {
       uploadStatusText.textContent = `Upload error: ${err.message}`;
       appendLog(`File upload failed: ${err.message}`, 'System', 'error');
     } finally {
       assetFileInput.value = '';
+      if (uploadProgressWrap && uploadProgressBar) {
+        setTimeout(() => {
+          uploadProgressWrap.style.display = 'none';
+          uploadProgressBar.style.width = '0%';
+        }, 450);
+      }
     }
   }
 
   function renderUploadedFileChips() {
     uploadedFilesList.innerHTML = '';
+    if (uploadCountBadge) uploadCountBadge.textContent = String(stagedUploadedFiles.length);
+    if (btnClearUploads) btnClearUploads.style.display = stagedUploadedFiles.length ? 'inline' : 'none';
+
     stagedUploadedFiles.forEach((f, idx) => {
       const chip = document.createElement('span');
       chip.className = 'file-chip';
       const icon = f.modality === 'audio' ? '🎵' : f.modality === 'image' ? '🖼️' : f.modality === 'video' ? '🎬' : '📄';
-      chip.innerHTML = `${icon} ${escapeHtml(f.original_name || f.saved_name)} <button type="button" title="Remove">&times;</button>`;
+      const sizeStr = formatBytes(f.size_bytes);
+      chip.innerHTML = `${icon} <span>${escapeHtml(f.original_name || f.saved_name)}</span> <span class="file-chip-size">${sizeStr}</span> <button type="button" title="Remove file">&times;</button>`;
       chip.querySelector('button').addEventListener('click', () => {
         stagedUploadedFiles.splice(idx, 1);
         if (!stagedUploadedFiles.length) {
           stagedUploadSessionId = null;
         }
         renderUploadedFileChips();
-        uploadStatusText.textContent = stagedUploadedFiles.length ? `${stagedUploadedFiles.length} file(s) ready` : 'No files attached';
+        uploadStatusText.textContent = stagedUploadedFiles.length
+          ? `${stagedUploadedFiles.length} file(s) ready for ingestion`
+          : 'No files attached';
       });
       uploadedFilesList.appendChild(chip);
     });
+  }
+
+  async function handleScanLocalFolder() {
+    const folderVal = inputFolderPath ? inputFolderPath.value.trim() : '';
+    if (!folderVal) {
+      if (folderScanStatus) folderScanStatus.textContent = 'Enter a local folder path first.';
+      if (inputFolderPath) inputFolderPath.focus();
+      return;
+    }
+
+    if (btnScanFolder) btnScanFolder.disabled = true;
+    if (folderScanStatus) folderScanStatus.textContent = 'Scanning folder...';
+    if (folderScanPreview) folderScanPreview.style.display = 'none';
+
+    try {
+      const res = await fetch('/api/assets/scan-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder_path: folderVal }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Folder scan failed.');
+
+      const counts = data.counts || {};
+      if (folderCountBadge) folderCountBadge.textContent = String(counts.total || 0);
+      if (folderScanStatus) {
+        folderScanStatus.textContent = `Found ${counts.total || 0} asset(s) in ${data.folder_path}`;
+      }
+      renderFolderScanPreview(data);
+      appendLog(`Scanned local folder '${data.folder_path}': ${counts.total || 0} assets discovered.`, 'User', 'success');
+    } catch (err) {
+      if (folderCountBadge) folderCountBadge.textContent = '0';
+      if (folderScanStatus) folderScanStatus.textContent = `Scan error: ${err.message}`;
+      if (folderScanPreview) {
+        folderScanPreview.style.display = 'block';
+        folderScanPreview.innerHTML = `<div style="color: var(--accent-rose); font-size: 0.78rem;">⚠️ ${escapeHtml(err.message)}</div>`;
+      }
+    } finally {
+      if (btnScanFolder) btnScanFolder.disabled = false;
+    }
+  }
+
+  function renderFolderScanPreview(data) {
+    if (!folderScanPreview) return;
+    const c = data.counts || {};
+    const combined = []
+      .concat((data.images || []).map(x => Object.assign({ icon: '🖼️', cat: 'image' }, x)))
+      .concat((data.documents || []).map(x => Object.assign({ icon: '📄', cat: 'doc' }, x)))
+      .concat((data.audio_files || []).map(x => Object.assign({ icon: '🎵', cat: 'audio' }, x)))
+      .concat((data.video_files || []).map(x => Object.assign({ icon: '🎬', cat: 'video' }, x)));
+
+    const listHtml = combined.slice(0, 30).map(item => `
+      <div class="scan-file-item">
+        <span>${item.icon} ${escapeHtml(item.filename)}</span>
+        <span class="file-chip-size">${formatBytes(item.size_bytes)}</span>
+      </div>
+    `).join('');
+
+    folderScanPreview.style.display = 'block';
+    folderScanPreview.innerHTML = `
+      <div class="scan-summary-pills">
+        <span class="badge badge-completed">🖼️ ${c.images || 0} Images</span>
+        <span class="badge badge-planning">📄 ${c.documents || 0} Docs</span>
+        <span class="badge badge-idle">🎵 ${c.audio || 0} Audio</span>
+        <span class="badge badge-idle">🎬 ${c.video || 0} Video</span>
+      </div>
+      <div class="scan-file-list">
+        ${listHtml || '<div style="color: var(--text-dim);">No supported media or document files discovered.</div>'}
+      </div>
+    `;
   }
 
   // -------------------------------------------------------------------------
@@ -410,15 +734,32 @@
   // Run Production, Multi-Turn Revision & Approval Actions
   // -------------------------------------------------------------------------
   function collectConfigOverrides() {
-    return {
+    const scope = (overrideVideoScope && overrideVideoScope.value) || 'agent_selective';
+    const videoEnabled = overrideVideoGen ? Boolean(overrideVideoGen.checked) : (scope !== 'none');
+    const sfxEnabled = overrideSfxAmbient ? Boolean(overrideSfxAmbient.checked) : true;
+    const budgetRaw = overrideMaxBudget ? parseFloat(overrideMaxBudget.value) : NaN;
+
+    const overrides = {
       grid_layout: (overrideGridLayout && overrideGridLayout.value) || '2x2',
-      enable_video_gen: overrideVideoGen ? Boolean(overrideVideoGen.checked) : true,
+      video_scope: videoEnabled ? scope : 'none',
+      enable_video_gen: videoEnabled,
+      hero_resolution: (overrideHeroRes && overrideHeroRes.value) || '720p',
+      action_resolution: (overrideVideoRes && overrideVideoRes.value) || '360p',
       video_resolution: (overrideVideoRes && overrideVideoRes.value) || '360p',
       enable_liveliness: overrideLiveliness ? Boolean(overrideLiveliness.checked) : true,
+      enable_dual_voice: overrideDualVoice ? Boolean(overrideDualVoice.checked) : true,
+      enable_procedural_music: overrideProceduralMusic ? Boolean(overrideProceduralMusic.checked) : true,
+      enable_sfx_library: sfxEnabled,
+      enable_ambient_bed: sfxEnabled,
+      enable_intro_outro: overrideIntroOutro ? Boolean(overrideIntroOutro.checked) : true,
       batch_api_mode: Boolean(overrideBatchApi && overrideBatchApi.checked),
       enable_sam: overrideSam ? Boolean(overrideSam.checked) : true,
       enable_bgm: Boolean(overrideBgm && overrideBgm.checked),
     };
+    if (!Number.isNaN(budgetRaw) && budgetRaw > 0) {
+      overrides.max_run_usd = budgetRaw;
+    }
+    return overrides;
   }
 
   async function handleStartProduction() {
@@ -440,6 +781,7 @@
         topic: topic,
         verbatim_mode: verbatim,
         requested_parts: null,
+        harness: (agyHarnessAvailable && selectedHarness === 'agy') ? 'agy' : 'adk',
         input_folder: folderVal || null,
         uploaded_files: stagedUploadedFiles.length ? stagedUploadedFiles.map(f => f.path) : null,
         upload_session_id: stagedUploadedFiles.length ? stagedUploadSessionId : null,
@@ -465,6 +807,16 @@
       metaBar.style.display = 'flex';
       metaRunId.textContent = currentRunId;
       metaFolderName.textContent = data.folder_name;
+      if (metaAgyConv) {
+        if (data.harness === 'agy') {
+          metaAgyConv.style.display = 'inline-flex';
+          metaAgyConv.textContent = data.agy_conversation_id
+            ? `⚡ AGY: ${data.agy_conversation_id.slice(0, 8)}`
+            : '⚡ AGY Session Launching...';
+        } else {
+          metaAgyConv.style.display = 'none';
+        }
+      }
 
       appendLog(`Run initialized: ${currentRunId}`, 'System', 'success');
       appendLog(`Per-run folder: ${data.output_dir}`, 'System', 'info');
@@ -629,6 +981,25 @@
       const update = JSON.parse(e.data);
       if (update.cost_metrics) updateBudgetDisplay(update.cost_metrics);
       updateLiveSpotlight(update);
+    });
+
+    eventSource.addEventListener('agy_conversation_started', (e) => {
+      const info = JSON.parse(e.data);
+      if (metaAgyConv && info.conversation_id) {
+        metaAgyConv.style.display = 'inline-flex';
+        metaAgyConv.textContent = `⚡ AGY: ${info.conversation_id.slice(0, 8)}`;
+        metaAgyConv.title = info.conversation_link || info.conversation_id;
+      }
+      appendLog(`Antigravity conversation active: ${info.conversation_id}`, 'AGYBridge', 'success');
+    });
+
+    eventSource.addEventListener('agy_state_update', (e) => {
+      const info = JSON.parse(e.data);
+      if (metaAgyConv && info.conversation_id) {
+        metaAgyConv.style.display = 'inline-flex';
+        const stateLabel = (info.run_state || '').replace('RUN_STATE_', '') || 'ACTIVE';
+        metaAgyConv.textContent = `⚡ AGY (${stateLabel}): ${info.conversation_id.slice(0, 8)}`;
+      }
     });
 
     eventSource.addEventListener('part_completed', (e) => {

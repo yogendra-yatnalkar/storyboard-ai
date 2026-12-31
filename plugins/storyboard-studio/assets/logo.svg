@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Storyboard AI Studio Logo">
+  <defs>
+    <linearGradient id="sbBg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="sbAccent" x1="28" y1="28" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <!-- 10%+ safe margin: artwork strictly within 14..114 -->
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="url(#sbBg)" stroke="url(#sbAccent)" stroke-width="3.5"/>
+  <!-- 2x2 full-bleed storyboard grid frame -->
+  <rect x="27" y="30" width="33" height="24" rx="4" fill="#FFFFFF" stroke="#0F172A" stroke-width="2"/>
+  <rect x="68" y="30" width="33" height="24" rx="4" fill="#FFFFFF" stroke="#0F172A" stroke-width="2"/>
+  <rect x="27" y="60" width="33" height="24" rx="4" fill="#FFFFFF" stroke="#0F172A" stroke-width="2"/>
+  <rect x="68" y="60" width="33" height="24" rx="4" fill="#FEF3C7" stroke="#F59E0B" stroke-width="2"/>
+  <!-- Minimalist selective-color whiteboard doodles inside panels -->
+  <path d="M33 48 L42 38 L50 44 L55 36" fill="none" stroke="#C62828" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="84" cy="42" r="6" fill="none" stroke="#06B6D4" stroke-width="3"/>
+  <path d="M33 76 Q43 66 54 74" fill="none" stroke="#111827" stroke-width="2.8" stroke-linecap="round"/>
+  <!-- Play / motion triangle in active 4th panel -->
+  <polygon points="80,66 93,72 80,78" fill="#D97706"/>
+  <!-- Whiteboard marker nib bar at bottom -->
+  <rect x="36" y="94" width="56" height="6" rx="3" fill="url(#sbAccent)"/>
+</svg>

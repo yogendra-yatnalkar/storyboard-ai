@@ -1,20 +1,22 @@
-"""Behavioral, real Canvas 2D render, and trajectory evals for ``LivelinessAgent`` ($0.00 offline).
+"""Behavioral, real Canvas 2D / SB.* render, and trajectory evals for ``LivelinessAgent`` ($0.00 offline).
 
 Verifies:
-1. Model & thinking tiering: ``gemini-4-neon`` with ``thinking_level="medium"``.
+1. Model & thinking tiering: RV5 default ``gemini-4-neon`` with ``thinking_level="medium"``,
+   plus optional override to ``gemini-4-helium``.
 2. Fast ``<1ms`` pre-flight static JS validation (``validate_canvas_js``):
    accepts valid ``renderFrame``, rejects missing ``renderFrame`` and forbidden APIs
    (``fetch``, ``XMLHttpRequest``, ``WebSocket``, ``eval``, ``new Function``,
    ``while(true)``, ``for(;;)``, ``importScripts``) BEFORE launching Chrome.
-3. Neon JS codegen + REAL offline headless Chrome/Playwright Canvas 2D render:
+3. Neon JS codegen + REAL offline headless Chrome/Playwright Canvas 2D + ``window.SB.*`` render:
+   - Prompt documents the full ``window.SB.*`` toolkit (``SB.drawDataChart``,
+     ``SB.drawAnimatedArrow``, ``SB.drawFlowParticles``, ``SB.renderWebGLGlow``).
    - Saves generated JS strictly inside ``work_dir`` (``liveliness_p1_s2_*.js``).
    - Produces a valid non-empty MP4 with real frame-to-frame motion (zero static freeze!).
    - Records ``LivelinessAgent`` token + thoughts usage in ``RunCostLedger``.
-4. Automatic self-healing JS-error retry:
-   - Pre-flight rejection retries without launching Chrome on the broken attempt.
-   - Chrome runtime ``js_error`` feeds the exact error back to Neon and succeeds on retry.
-5. Hard retry cap (``cfg.liveliness.max_codegen_retries = 2`` -> max 3 attempts) falls
-   back cleanly to ``render_layered_motion_fallback`` (never infinite loop, never freeze).
+4. Primary RV4/RV5 ``code_animation`` mode: real headless Chrome render exercising
+   ``SB.drawDataChart``, ``SB.drawAnimatedArrow``, ``SB.drawFlowParticles``,
+   ``SB.drawLayerFloat``, and ``SB.renderWebGLGlow`` at ``1280x720@24fps``.
+5. Automatic self-healing JS-error retry & hard retry cap fallback.
 6. Real ADK ``LivelinessAgent`` trajectory eval + shared ``tools.adk_tools.animate_panel_liveliness``.
 """
 
@@ -107,13 +109,20 @@ class _ScriptedNeonClient:
 
 
 def test_liveliness_agent_model_and_medium_thinking_config() -> None:
-    """LivelinessAgent must run on gemini-4-neon with thinking_level='medium'."""
+    """RV5 LivelinessAgent defaults to gemini-4-neon ('medium') and honors helium overrides."""
     cfg = load_config()
+    assert cfg.liveliness.model == "gemini-4-neon"
+    assert cfg.liveliness.use_motion_primitives_library is True
     agent = create_liveliness_agent(config=cfg)
     assert agent.model == "gemini-4-neon"
     thinking_cfg = getattr(agent.generate_content_config, "thinking_config", None)
     assert thinking_cfg is not None
     assert "medium" in str(getattr(thinking_cfg, "thinking_level", "")).lower()
+
+    # Configurable override to gemini-4-helium must still work cleanly
+    helium_cfg = load_config(overrides={"liveliness.model": "gemini-4-helium"})
+    helium_agent = create_liveliness_agent(config=helium_cfg)
+    assert helium_agent.model == "gemini-4-helium"
 
 
 def test_liveliness_preflight_static_js_validator() -> None:
@@ -186,6 +195,10 @@ def test_liveliness_neon_codegen_real_chrome_canvas_2d_render_and_work_dir_js(tm
     assert "#E68A00" in str(fake_neon.calls[0]["contents"])
     assert "#C62828" in str(fake_neon.calls[0]["contents"])
     assert "24fps" in str(fake_neon.calls[0]["contents"])
+    assert "SB.drawDataChart" in str(fake_neon.calls[0]["contents"])
+    assert "SB.drawAnimatedArrow" in str(fake_neon.calls[0]["contents"])
+    assert "SB.drawFlowParticles" in str(fake_neon.calls[0]["contents"])
+    assert "SB.renderWebGLGlow" in str(fake_neon.calls[0]["contents"])
     assert res.video_path and Path(res.video_path).is_file()
     assert Path(res.video_path).stat().st_size > 1000
 
@@ -196,7 +209,7 @@ def test_liveliness_neon_codegen_real_chrome_canvas_2d_render_and_work_dir_js(tm
     assert js_file.parent.resolve() == run_ctx.work_dir.resolve()
     assert js_file.name.startswith("liveliness_p1_s2_") and js_file.name.endswith(".js")
 
-    # Verify Neon model + medium thinking was used and recorded in RunCostLedger
+    # Verify RV5 default Neon model + medium thinking was used and recorded in RunCostLedger
     assert len(fake_neon.calls) == 1
     assert fake_neon.calls[0]["model"] == "gemini-4-neon"
     cost_report = run_ctx.ledger.build_cost_report()
@@ -217,6 +230,108 @@ def test_liveliness_neon_codegen_real_chrome_canvas_2d_render_and_work_dir_js(tm
     assert len(frames) >= 20
     diff_score = float(np.mean(np.abs(frames[0].astype(np.float32) - frames[len(frames) // 2].astype(np.float32))))
     assert diff_score > 0.1, f"Expected lively frame motion, got near-static diff={diff_score}"
+
+
+def test_liveliness_rv4_primary_code_animator_sb_chart_arrow_and_webgl_real_chrome(
+    tmp_path: Path,
+) -> None:
+    """Exercise RV4 primary code_animation mode using real window.SB.* chart/arrow/WebGL primitives."""
+    cfg = load_config()
+    run_ctx = create_run_context(run_id="eval_live_sb", output_dir=tmp_path / "run_sb", config=cfg)
+    run_ctx.ensure_dirs()
+
+    panel_path = _create_whiteboard_panel(run_ctx.work_dir / "chart_panel.png")
+    seg_path = _create_sam_segmentation_json(run_ctx.work_dir / "chart_panel.seg.json")
+
+    sb_chart_js = """
+function renderFrame(ctx, t, duration, assets, SB) {
+  const w = ctx.canvas.width;
+  const h = ctx.canvas.height;
+  const p = duration > 0 ? Math.min(1, Math.max(0, t / duration)) : 0;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, w, h);
+
+  if (t === 0) {
+    if (assets && assets.panel) {
+      ctx.drawImage(assets.panel, 0, 0, w, h);
+    }
+    return;
+  }
+
+  ctx.save();
+  SB.applyCamera(ctx, t, duration, { zoom: 1.03, panX: 8, panY: -4 });
+  if (assets && assets.panel) {
+    ctx.drawImage(assets.panel, 0, 0, w, h);
+  }
+  const layers = (assets && assets.layers) || [];
+  if (layers.length > 0) {
+    SB.drawLayerFloat(ctx, layers[0], t, { ampY: 6, freq: 1.1, phase: 0.2 });
+  }
+  SB.drawDataChart(ctx, {
+    type: 'line',
+    x: 100,
+    y: 440,
+    width: 340,
+    height: 180,
+    values: [45, 58, 72, 84],
+    labels: ['2000', '2010', '2020', '2026'],
+    color: '#E68A00',
+    accent: '#C62828',
+    progress: p,
+  });
+  SB.drawAnimatedArrow(ctx, {
+    points: [{ x: 470, y: 520 }, { x: 640, y: 460 }, { x: 820, y: 410 }],
+    progress: p,
+    color: '#C62828',
+    lineWidth: 4,
+  });
+  SB.drawFlowParticles(ctx, {
+    points: [{ x: 470, y: 520 }, { x: 640, y: 460 }, { x: 820, y: 410 }],
+    t: t,
+    count: 5,
+    color: '#E68A00',
+  });
+  SB.renderWebGLGlow(ctx, t, { x: w * 0.65, y: h * 0.4, radius: 160, color: '#E68A00', intensity: 0.35 });
+  ctx.restore();
+}
+""".strip()
+
+    fake_client = _ScriptedNeonClient([sb_chart_js])
+    with run_context_scope(run_ctx):
+        res = generate_panel_liveliness(
+            panel_image_path=str(panel_path),
+            duration_sec=1.2,
+            narration="Exchange rates climbed steadily across four decades.",
+            visual_description="USD to INR exchange rate line chart with animated flow arrows",
+            segmentation_path=str(seg_path),
+            is_primary_code_animator=True,
+            scene_id="part_1",
+            subscene_id="part_1_sub_3",
+            config=cfg,
+            client=fake_client,
+        )
+
+    assert res.status == "success", res
+    assert res.backend == "canvas_2d"
+    assert res.frame_count >= 24
+    assert "PRIMARY POST-DRAWING ANIMATOR" in str(fake_client.calls[0]["contents"])
+    assert res.video_path and Path(res.video_path).is_file()
+
+    cap = cv2.VideoCapture(res.video_path)
+    try:
+        frames: List[np.ndarray] = []
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frames.append(frame)
+    finally:
+        cap.release()
+    assert len(frames) >= 24
+    # Verify real motion from t=0 -> mid -> end!
+    diff_mid = float(np.mean(np.abs(frames[0].astype(np.float32) - frames[len(frames) // 2].astype(np.float32))))
+    diff_end = float(np.mean(np.abs(frames[0].astype(np.float32) - frames[-1].astype(np.float32))))
+    assert diff_mid > 0.25 and diff_end > 0.35, f"Expected rich SB.* motion, got mid={diff_mid}, end={diff_end}"
 
 
 def test_liveliness_self_healing_retry_on_preflight_and_chrome_js_error(

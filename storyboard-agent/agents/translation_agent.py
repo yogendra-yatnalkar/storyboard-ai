@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -68,7 +69,14 @@ from tools.media_tools import (
     concat_audio_segments,
     mux_audio_onto_video,
 )
-from tools.text_overlay_tool import load_overlay_metadata, rerender_overlays_for_translation
+from tools.text_overlay_tool import (
+    composite_timed_svg_overlays,
+    load_overlay_metadata,
+    load_svg_overlays_manifest,
+    render_svg_callout_to_png,
+    rerender_overlays_for_translation,
+    save_svg_overlays_manifest,
+)
 from tools.transcribe_tool import transcribe_audio, write_srt_from_transcript
 from tools.tts_tool import synthesize_tts_audio as _synth_tts_impl
 
@@ -88,6 +96,8 @@ class TranslationResult(BaseModel):
     subtitles_path: Optional[str] = None
     translated_audio_path: Optional[str] = None
     rerendered_overlays: List[str] = Field(default_factory=list)
+    translated_svg_overlays_count: int = 0
+    word_pop_applied: bool = False
     manifest_path: Optional[str] = None
     cost_report_path: Optional[str] = None
     cost_report: Optional[Dict[str, Any]] = None
@@ -418,6 +428,8 @@ def translate_video(
     voice_name: Optional[str] = None,
     burn_subtitles_flag: bool = True,
     burn_subtitles: Optional[bool] = None,
+    word_pop: Optional[bool] = None,
+    translated_overlays: Optional[Sequence[Dict[str, Any]]] = None,
     overlay_metadata_paths: Optional[Sequence[str]] = None,
     config: Optional[StoryboardConfig] = None,
     client: Any = None,
@@ -576,7 +588,8 @@ def translate_video(
                     error="No translated TTS segments were synthesized.",
                 )
 
-            # Step 4: Mux translated audio onto master_clean.mp4 + burn UTF-8 subtitles
+            # Step 4: Mux translated audio onto callout-free master_clean.mp4, swap target SVGs,
+            # optionally align word-pop timestamps on translated audio, and burn UTF-8 subtitles!
             muxed_path = str(work_dir / f"muxed_{eff_lang}.mp4")
             mux_out = mux_audio_onto_video(
                 clean_video_path=video_for_mux,
@@ -593,6 +606,122 @@ def translate_video(
                     error="Failed to mux translated audio onto clean video.",
                 )
 
+            manifest_path_obj = eff_run_dir / "manifest.json"
+            existing_manifest = None
+            accent_hex = "#E68A00"
+            svg_overlays_manifest_path = eff_run_dir / "svg_overlays.json"
+            if manifest_path_obj.is_file():
+                try:
+                    existing_manifest = load_manifest(manifest_path_obj)
+                    color_bible_snap = existing_manifest.config_snapshot.get("color_bible")
+                    if isinstance(color_bible_snap, dict) and color_bible_snap.get("primary_hex"):
+                        accent_hex = str(color_bible_snap["primary_hex"])
+                    if existing_manifest.artifacts.svg_overlays_path:
+                        cand_svg = Path(existing_manifest.artifacts.svg_overlays_path)
+                        if cand_svg.is_file():
+                            svg_overlays_manifest_path = cand_svg
+                except Exception:  # pylint: disable=broad-exception-caught
+                    existing_manifest = None
+
+            # Step 4a: Swap & composite translated timed vector SVG overlays onto callout-free mux_out
+            rerendered_overlays: List[str] = []
+            translated_svg_count = 0
+            video_for_burn = mux_out
+            base_timed_overlays = (
+                load_svg_overlays_manifest(svg_overlays_manifest_path)
+                if svg_overlays_manifest_path.is_file()
+                else []
+            )
+            if translated_overlays is not None or base_timed_overlays:
+                target_ov_dir = eff_run_dir / "overlays" / eff_lang
+                target_ov_dir.mkdir(parents=True, exist_ok=True)
+                resolved_tr_overlays: List[Dict[str, Any]] = []
+
+                if translated_overlays is not None:
+                    base_by_id = {
+                        str(item.get("overlay_id") or ""): item for item in base_timed_overlays
+                    }
+                    for idx_ov, item in enumerate(translated_overlays, start=1):
+                        merged_ov = dict(base_by_id.get(str(item.get("overlay_id") or ""), {}))
+                        merged_ov.update(dict(item))
+                        ov_id = str(merged_ov.get("overlay_id") or f"ov_{idx_ov}")
+                        merged_ov["overlay_id"] = ov_id
+                        merged_ov["language"] = eff_lang
+                        merged_ov["svg_path"] = str(target_ov_dir / f"{ov_id}.svg")
+                        merged_ov["png_path"] = str(target_ov_dir / f"{ov_id}.png")
+                        resolved_tr_overlays.append(merged_ov)
+                else:
+                    texts_to_translate: Dict[str, str] = {}
+                    for idx_ov, item in enumerate(base_timed_overlays, start=1):
+                        ov_id = str(item.get("overlay_id") or f"ov_{idx_ov}")
+                        if item.get("title"):
+                            texts_to_translate[f"{ov_id}__title"] = str(item["title"])
+                        if item.get("subtitle"):
+                            texts_to_translate[f"{ov_id}__subtitle"] = str(item["subtitle"])
+                    translated_map = _translate_overlay_texts(
+                        texts_to_translate,
+                        eff_lang,
+                        config=cfg,
+                        client=client,
+                    )
+                    for idx_ov, item in enumerate(base_timed_overlays, start=1):
+                        ov_id = str(item.get("overlay_id") or f"ov_{idx_ov}")
+                        tr_item = dict(item)
+                        tr_item["overlay_id"] = ov_id
+                        tr_item["language"] = eff_lang
+                        if f"{ov_id}__title" in translated_map:
+                            tr_item["title"] = translated_map[f"{ov_id}__title"]
+                        if f"{ov_id}__subtitle" in translated_map:
+                            tr_item["subtitle"] = translated_map[f"{ov_id}__subtitle"]
+                        tr_item["svg_path"] = str(target_ov_dir / f"{ov_id}.svg")
+                        tr_item["png_path"] = str(target_ov_dir / f"{ov_id}.png")
+                        resolved_tr_overlays.append(tr_item)
+
+                rendered_timed_overlays: List[Dict[str, Any]] = []
+                for ov_entry in resolved_tr_overlays:
+                    if not str(ov_entry.get("title") or "").strip():
+                        continue
+                    try:
+                        png_out = render_svg_callout_to_png(
+                            svg_path=ov_entry.get("svg_path"),
+                            output_png_path=ov_entry.get("png_path"),
+                            title=str(ov_entry.get("title") or ""),
+                            subtitle=ov_entry.get("subtitle"),
+                            accent_hex=str(ov_entry.get("accent_hex") or accent_hex),
+                            position=str(ov_entry.get("position") or "top_left"),
+                            style=str(ov_entry.get("style") or "card"),
+                            language=eff_lang,
+                            width=cfg.execution.output_width,
+                            height=cfg.execution.output_height,
+                        )
+                        ov_entry["png_path"] = png_out
+                        rendered_timed_overlays.append(ov_entry)
+                        rerendered_overlays.append(png_out)
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.warning(
+                            "Skipping translated SVG render for %s: %s",
+                            ov_entry.get("overlay_id"),
+                            exc,
+                        )
+
+                if rendered_timed_overlays:
+                    save_svg_overlays_manifest(
+                        rendered_timed_overlays,
+                        target_ov_dir / f"svg_overlays_{eff_lang}.json",
+                    )
+                    comp_tr = composite_timed_svg_overlays(
+                        video_path=mux_out,
+                        overlays=rendered_timed_overlays,
+                        output_path=str(work_dir / f"muxed_svg_{eff_lang}.mp4"),
+                    )
+                    if comp_tr and os.path.isfile(comp_tr):
+                        if comp_tr != mux_out:
+                            temp_files_to_clean.append(Path(mux_out))
+                            temp_files_to_clean.append(Path(comp_tr))
+                        video_for_burn = comp_tr
+                        translated_svg_count = len(rendered_timed_overlays)
+
+            # Step 4b: Write SRT + optional target-audio word-pop alignment -> burn UTF-8 subtitles
             translated_doc = TranscriptDocument(
                 run_id=transcript_doc.run_id,
                 language=eff_lang,
@@ -605,22 +734,55 @@ def translate_video(
             srt_path = str(eff_run_dir / f"subtitles_{eff_lang}.srt")
             write_srt_from_transcript(translated_doc, srt_path)
 
+            eff_word_pop = (
+                bool(getattr(cfg.subtitles, "translated_word_pop", True))
+                if word_pop is None
+                else bool(word_pop)
+            )
+            word_pop_doc: Optional[TranscriptDocument] = None
+            word_pop_applied = False
+            if eff_burn and eff_word_pop:
+                try:
+                    aligned_tx = transcribe_audio(
+                        audio_path=translated_audio_path,
+                        language=eff_lang,
+                        output_dir=work_dir,
+                        save_files=False,
+                        agent_name="TranslationAgent",
+                        genai_client=client,
+                    )
+                    if aligned_tx is not None and getattr(aligned_tx, "words", None):
+                        word_pop_doc = aligned_tx
+                        word_pop_applied = True
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    logger.warning(
+                        "Translated word-pop transcription unavailable (%s); using proportional cues.",
+                        exc,
+                    )
+
             final_video_path = str(eff_run_dir / f"master_subtitled_{eff_lang}.mp4")
             if eff_burn:
                 burned = _burn_subtitles_impl(
-                    video_path=mux_out,
+                    video_path=video_for_burn,
                     srt_path=srt_path,
                     output_path=final_video_path,
                     language=eff_lang,
+                    transcript_doc=word_pop_doc,
+                    accent_hex=accent_hex,
+                    word_pop=word_pop_applied,
+                    words_per_chunk=int(getattr(cfg.subtitles, "words_per_chunk", 4)),
                 )
-                final_video_path = burned or mux_out
-                if final_video_path != mux_out:
-                    temp_files_to_clean.append(Path(mux_out))
+                final_video_path = burned or video_for_burn
+                if final_video_path != video_for_burn:
+                    temp_files_to_clean.append(Path(video_for_burn))
             else:
-                final_video_path = mux_out
+                if video_for_burn != final_video_path and os.path.isfile(video_for_burn):
+                    shutil.copy2(video_for_burn, final_video_path)
+                    temp_files_to_clean.append(Path(video_for_burn))
+                else:
+                    final_video_path = video_for_burn
 
-            # Step 5: Re-render vector SVG overlays at $0 image-gen cost when metadata exists
-            rerendered_overlays: List[str] = []
+            # Step 5: Legacy per-panel PanelOverlayMetadata re-render when metadata exists
             meta_files = _discover_overlay_metadata_paths(eff_run_dir, overlay_metadata_paths)
             for meta_path in meta_files:
                 try:
@@ -669,7 +831,6 @@ def translate_video(
                     save_cost_report(tr_report, root_cost_path)
                     cost_report_dict = tr_report.model_dump(mode="json")
 
-            manifest_path_obj = eff_run_dir / "manifest.json"
             if manifest_path_obj.is_file():
                 manifest = load_manifest(manifest_path_obj)
                 manifest.artifacts.master_subtitled_videos[eff_lang] = final_video_path
@@ -717,6 +878,8 @@ def translate_video(
                 subtitles_path=srt_path,
                 translated_audio_path=translated_audio_path,
                 rerendered_overlays=rerendered_overlays,
+                translated_svg_overlays_count=translated_svg_count,
+                word_pop_applied=word_pop_applied,
                 manifest_path=str(manifest_path_obj) if manifest_path_obj.is_file() else None,
                 cost_report_path=str(tr_cost_path) if tr_cost_path.is_file() else None,
                 cost_report=cost_report_dict,
@@ -774,14 +937,16 @@ def execute_video_translation_tool(
 
 
 TRANSLATION_AGENT_INSTRUCTION = (
-    "You are TranslationAgent (gemini-4-helium, medium thinking) for Storyboard AI v2.\n"
+    "You are TranslationAgent (gemini-4-helium, medium thinking) for Storyboard AI v2 (RV7).\n"
     "RULES:\n"
-    "1. ALWAYS reuse existing `transcript.json` with ZERO `gemini-transcribe-1` calls! Call "
+    "1. ALWAYS reuse existing `transcript.json` with ZERO source re-transcription calls! Call "
     "`transcribe_audio_track` ONLY for external videos that have no saved `transcript.json`.\n"
     "2. Translate narration segments with timing awareness so speech fits within [0.92x, 1.12x] "
-    "atempo bounds, synthesize target TTS, mux onto `master_clean.mp4`, burn UTF-8 Indic/global "
-    "subtitles, re-render vector SVG overlays if metadata exists, and update `manifest.json` + "
-    "`cost_report.json`.\n"
+    "atempo bounds, synthesize target TTS, mux onto callout-free `master_clean.mp4`, swap and "
+    "composite translated vector SVG overlays from `svg_overlays.json` into `overlays/<lang>/`, "
+    "optionally run 1 word-pop alignment pass on `translated_audio_<lang>.wav` when "
+    "`subtitles.translated_word_pop=true` (falling back gracefully to proportional cues), burn "
+    "UTF-8 Indic/global subtitles, and update `manifest.json` + `cost_report.json`.\n"
     "Invoke `execute_video_translation_tool` to execute the full translation pipeline."
 )
 

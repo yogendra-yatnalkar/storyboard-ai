@@ -30,7 +30,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -748,12 +748,15 @@ def build_contact_sheet(
     cols: Optional[int] = None,
     cell_width: int = 320,
     cell_height: int = 270,
+    image_format: Optional[str] = None,
 ) -> ContactSheetBundle:
     """Stitches thumbnails into a clean numbered Contact Sheet (#1..#N).
 
     Each tile displays a clear high-contrast ``#N`` badge in the top bar, an
     aspect-ratio-preserved thumbnail, and reported dimensions + engine + title
-    in the footer bar so Gemini Vision can compare candidates accurately.
+    in the footer bar so Vision or AGY ``read_file`` can compare candidates accurately.
+    Encodes PNG automatically when ``output_path`` ends with ``.png`` or
+    ``image_format="PNG"``; defaults to JPEG otherwise.
     """
     if not thumbnails:
         raise ValueError("Cannot build a contact sheet from an empty thumbnail list.")
@@ -804,8 +807,17 @@ def build_contact_sheet(
         title_clean = " ".join((item.candidate.title or "Untitled").split())[:46]
         draw.text((left + 8, footer_y + 10), title_clean, fill=(40, 45, 55), font=font)
 
+    use_png = (
+        (image_format or "").strip().upper() == "PNG"
+        or bool(output_path and output_path.lower().endswith(".png"))
+    )
     buf = io.BytesIO()
-    canvas.save(buf, format="JPEG", quality=88, optimize=True)
+    if use_png:
+        canvas.save(buf, format="PNG", optimize=True)
+        mime_type = "image/png"
+    else:
+        canvas.save(buf, format="JPEG", quality=88, optimize=True)
+        mime_type = "image/jpeg"
     sheet_bytes = buf.getvalue()
 
     saved: Optional[str] = None
@@ -817,7 +829,7 @@ def build_contact_sheet(
 
     return ContactSheetBundle(
         sheet_bytes=sheet_bytes,
-        sheet_mime_type="image/jpeg",
+        sheet_mime_type=mime_type,
         sheet_width=sheet_w,
         sheet_height=sheet_h,
         items=list(thumbnails),
@@ -825,8 +837,118 @@ def build_contact_sheet(
     )
 
 
+def _record_contact_sheet_free_search(query: str) -> None:
+    """Records a $0.00 free search event in active RunCostLedger if present."""
+    try:
+        from core.cost_engine import get_current_ledger
+
+        ledger = get_current_ledger()
+        if ledger is not None:
+            ledger.record_free_search(
+                count=1,
+                provider="free_ref_cascade",
+                agent_name="reference_contact_sheet",
+                metadata={"query": query},
+            )
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+
+def build_reference_contact_sheet(
+    query: str,
+    output_dir: str,
+    max_candidates: int = 8,
+    config: Any = None,
+    exclude_urls: Optional[Set[str]] = None,
+    grounding_urls: Optional[Iterable[str]] = None,
+    session: Optional[requests.Session] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """Builds a numbered 3x3 PNG contact sheet via the $0.00 cascade with ZERO LLM calls.
+
+    Designed for AGY-native workflows (``sb_build_ref_contact_sheet``) where the
+    caller inspects ``contact_sheet_path`` natively via ``read_file`` and selects
+    candidate URLs directly without spending Vision LLM API tokens.
+    """
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return {
+            "query": "",
+            "contact_sheet_path": None,
+            "candidates": [],
+            "status": "empty_query",
+        }
+
+    eff_max = max(1, min(9, int(max_candidates)))
+    if config is not None:
+        ref_cfg = getattr(config, "reference_search", None)
+        cfg_cands = getattr(ref_cfg, "contact_sheet_candidates", None) if ref_cfg is not None else None
+        if cfg_cands and max_candidates == 8:
+            eff_max = max(1, min(9, int(cfg_cands)))
+
+    _record_contact_sheet_free_search(clean_q)
+    candidates = search_reference_candidates(
+        clean_q,
+        max_candidates=eff_max,
+        exclude_urls=exclude_urls,
+        grounding_urls=grounding_urls,
+        session=session,
+        sleep_fn=sleep_fn,
+    )
+    if not candidates:
+        return {
+            "query": clean_q,
+            "contact_sheet_path": None,
+            "candidates": [],
+            "status": "no_candidates",
+        }
+
+    thumbnails = fetch_thumbnails_concurrently(
+        candidates,
+        max_thumbnails=eff_max,
+        session=session,
+    )
+    if not thumbnails:
+        return {
+            "query": clean_q,
+            "contact_sheet_path": None,
+            "candidates": [],
+            "status": "no_valid_thumbnails",
+        }
+
+    os.makedirs(output_dir, exist_ok=True)
+    sheet_filename = f"contact_sheet_{_slugify_query(clean_q)}_{uuid.uuid4().hex[:8]}.png"
+    sheet_path = os.path.abspath(os.path.join(output_dir, sheet_filename))
+
+    bundle = build_contact_sheet(
+        thumbnails,
+        output_path=sheet_path,
+        cols=3,
+        image_format="PNG",
+    )
+
+    candidate_records = [
+        {
+            "index": item.index,
+            "url": item.candidate.image_url,
+            "thumbnail_url": item.candidate.thumbnail_url,
+            "title": item.candidate.title,
+            "width": item.candidate.width or item.thumb_width,
+            "height": item.candidate.height or item.thumb_height,
+            "source": item.candidate.engine,
+        }
+        for item in bundle.items
+    ]
+    return {
+        "query": clean_q,
+        "contact_sheet_path": bundle.saved_path,
+        "candidates": candidate_records,
+        "status": "success",
+    }
+
+
 # ---------------------------------------------------------------------------
-# Full-Res Winner Download (With Automatic Fallback)
+# Full-Res Winner Download (With Automatic WebP/RGBA/CMYK -> RGB PNG Normalization)
 # ---------------------------------------------------------------------------
 
 def download_full_res_candidate(
@@ -839,8 +961,10 @@ def download_full_res_candidate(
 ) -> Optional[DownloadedReference]:
     """Downloads and validates a single full-resolution candidate image to disk.
 
-    Uses collision-free filenames (``ref_{slug}_{uuid8}{ext}``) and enforces
-    strict PIL decode + ``>= 200px`` minimum dimensions.
+    Automatically converts any downloaded ``.webp``, RGBA, LA, palette (``P``),
+    CMYK, or non-standard image into a clean RGB ``.png`` via Pillow (compositing
+    transparency onto pure ``#FFFFFF``) so raw ``.webp`` or non-RGB files never
+    enter downstream Nano Banana / OpenCV tools.
     """
     sess = session or get_pooled_session()
     try:
@@ -862,15 +986,26 @@ def download_full_res_candidate(
         return None
 
     with Image.open(io.BytesIO(raw_bytes)) as probe:
-        fmt = (probe.format or "JPEG").lower()
-    ext = ".jpg" if fmt == "jpeg" else (f".{fmt}" if fmt in ("png", "webp") else ".jpg")
+        fmt = (probe.format or "").lower()
+        orig_mode = probe.mode
+
+    needs_png_normalization = (
+        fmt == "webp"
+        or fmt not in ("jpeg", "png")
+        or orig_mode not in ("RGB", "L")
+    )
 
     os.makedirs(output_dir, exist_ok=True)
-    filename = f"ref_{_slugify_query(query)}_{uuid.uuid4().hex[:8]}{ext}"
-    out_path = os.path.abspath(os.path.join(output_dir, filename))
-
-    with open(out_path, "wb") as handle:
-        handle.write(raw_bytes)
+    if needs_png_normalization:
+        filename = f"ref_{_slugify_query(query)}_{uuid.uuid4().hex[:8]}.png"
+        out_path = os.path.abspath(os.path.join(output_dir, filename))
+        img.save(out_path, format="PNG", optimize=True)
+    else:
+        ext = ".jpg" if fmt == "jpeg" else ".png"
+        filename = f"ref_{_slugify_query(query)}_{uuid.uuid4().hex[:8]}{ext}"
+        out_path = os.path.abspath(os.path.join(output_dir, filename))
+        with open(out_path, "wb") as handle:
+            handle.write(raw_bytes)
 
     return DownloadedReference(
         image_path=out_path,
@@ -878,6 +1013,56 @@ def download_full_res_candidate(
         width=img.size[0],
         height=img.size[1],
     )
+
+
+def download_reference_images(
+    urls: Sequence[str],
+    output_dir: str,
+    query: str = "ref",
+    session: Optional[requests.Session] = None,
+    min_dim: int = MIN_VALID_IMAGE_DIM,
+    max_refs: int = 3,
+    timeout: float = 12.0,
+) -> List[Dict[str, Any]]:
+    """Downloads selected reference URLs and normalizes .webp/RGBA/CMYK -> RGB .png.
+
+    Strictly non-LLM helper for ``sb_download_selected_refs`` and direct callers.
+    """
+    downloaded_items: List[Dict[str, Any]] = []
+    cap = max(1, int(max_refs))
+    seen_urls: Set[str] = set()
+
+    for raw_url in urls:
+        if len(downloaded_items) >= cap:
+            break
+        clean_url = _normalize_url(str(raw_url or ""))
+        if not clean_url or clean_url in seen_urls:
+            continue
+        seen_urls.add(clean_url)
+        cand = ReferenceCandidate(
+            image_url=clean_url,
+            thumbnail_url=clean_url,
+            title=query,
+            engine="selected_url",
+        )
+        downloaded = download_full_res_candidate(
+            cand,
+            query=query,
+            output_dir=output_dir,
+            session=session,
+            min_dim=min_dim,
+            timeout=timeout,
+        )
+        if downloaded is not None:
+            downloaded_items.append(
+                {
+                    "url": clean_url,
+                    "image_path": downloaded.image_path,
+                    "width": downloaded.width,
+                    "height": downloaded.height,
+                }
+            )
+    return downloaded_items
 
 
 def download_winner_with_fallback(

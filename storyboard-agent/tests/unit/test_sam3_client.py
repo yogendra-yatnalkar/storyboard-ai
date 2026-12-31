@@ -1,7 +1,8 @@
 """Offline unit tests for Client-Optimized SAM 3 Segmentation Tool.
 
 Verifies:
-- gemini-4-helium (medium) prompted for 3-5 COARSE non-overlapping semantic
+- gemini-4-helium explicitly capped at thinking_level="minimal", max_output_tokens=512,
+  and response_mime_type="application/json" for 3-5 COARSE non-overlapping semantic
   drawing groups (strictly capped <= 5, background terms stripped).
 - In-memory panel resize to <= 768px width + JPEG q=85 upload (never upscales).
 - 45-minute in-memory Cloud Run Identity Token cache (eliminating repeated
@@ -36,6 +37,7 @@ from tools.segmentation_tool import (
     prepare_sam_upload_jpeg,
     reset_global_sam_semaphore,
     segment_panel,
+    segment_panel_with_groups,
     segmentation_tool_fn,
 )
 
@@ -90,10 +92,10 @@ def test_prepare_sam_upload_jpeg_downscales_wide_rgba_and_preserves_small_panels
 
 
 # ---------------------------------------------------------------------------
-# 2. Coarse 3-5 Semantic Drawing Groups via gemini-4-helium (medium)
+# 2. Coarse 3-5 Semantic Drawing Groups via gemini-4-helium (minimal, 512 tok)
 # ---------------------------------------------------------------------------
 
-def test_identify_coarse_drawing_groups_uses_helium_medium_and_caps_at_5(tmp_path: Path) -> None:
+def test_identify_coarse_drawing_groups_uses_helium_minimal_and_caps_at_5(tmp_path: Path) -> None:
     panel = _create_panel_png(tmp_path / "panel.png", width=1280, height=720)
     mock_client = MagicMock()
     # Model tries to return 8 noisy labels + background + duplicate
@@ -125,9 +127,58 @@ def test_identify_coarse_drawing_groups_uses_helium_medium_and_caps_at_5(tmp_pat
 
     call_kwargs = mock_client.models.generate_content.call_args.kwargs
     assert call_kwargs["model"] == "gemini-4-helium"
-    thinking_cfg = call_kwargs["config"].thinking_config
+    gen_cfg = call_kwargs["config"]
+    assert gen_cfg.response_mime_type == "application/json"
+    assert gen_cfg.max_output_tokens == 512
+    thinking_cfg = gen_cfg.thinking_config
     assert thinking_cfg is not None
-    assert str(thinking_cfg.thinking_level).lower().endswith("medium")
+    assert str(thinking_cfg.thinking_level).lower().endswith("minimal")
+
+
+def test_sam3_group_identifier_passes_minimal_thinking_and_512_max_tokens_to_registry(
+    tmp_path: Path,
+) -> None:
+    """Explicitly verifies thinking_level='minimal' & max_output_tokens=512 reach ModelCapabilityRegistry."""
+    from core.model_registry import get_model_registry
+
+    panel = _create_panel_png(tmp_path / "panel_cap.png", width=1280, height=720)
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _fake_gemini_groups_response(
+        ["Merchant", "Currency chart", "Gold coin"]
+    )
+
+    # Even when active config sets vision_qa_thinking_level="medium", sam3_group_identifier stays "minimal"
+    fake_cfg = SimpleNamespace(
+        models=SimpleNamespace(
+            vision_qa="gemini-4-helium",
+            vision_qa_thinking_level="medium",
+            subagent="gemini-4-helium",
+            subagent_thinking_level="medium",
+        )
+    )
+
+    registry = get_model_registry()
+    with (
+        patch("core.run_context.get_current_config", return_value=fake_cfg),
+        patch.object(
+            registry,
+            "build_generate_content_config",
+            wraps=registry.build_generate_content_config,
+        ) as spy_build_cfg,
+    ):
+        groups = identify_coarse_drawing_groups(str(panel), client=mock_client)
+
+    assert groups == ["Merchant", "Currency chart", "Gold coin"]
+    spy_build_cfg.assert_called_once_with(
+        model_id="gemini-4-helium",
+        thinking_level="minimal",
+        max_output_tokens=512,
+        response_mime_type="application/json",
+    )
+    gen_cfg = mock_client.models.generate_content.call_args.kwargs["config"]
+    assert gen_cfg.max_output_tokens == 512
+    assert gen_cfg.response_mime_type == "application/json"
+    assert str(gen_cfg.thinking_config.thinking_level).lower().endswith("minimal")
 
 
 # ---------------------------------------------------------------------------
@@ -665,3 +716,158 @@ def test_persistent_503_caps_at_single_retry_and_falls_back_cleanly(tmp_path: Pa
     assert len(sleep_delays) == 1
     assert 1.5 <= sleep_delays[0] <= 1.85
     mock_gpu_record.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 7. RV5 Non-LLM AGY Entrypoint: segment_panel_with_groups
+# ---------------------------------------------------------------------------
+
+def _regional_mask_b64(
+    box: tuple[int, int, int, int],
+    width: int = 128,
+    height: int = 72,
+) -> str:
+    mask = Image.new("L", (width, height), 0)
+    mask.paste(255, box)
+    buf = io.BytesIO()
+    mask.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_segment_panel_with_groups_zero_llm_calls_saves_metadata_and_rgba_cutouts(
+    tmp_path: Path,
+) -> None:
+    """Caller/AGY-supplied semantic_groups run SAM 3 directly with 0 LLM calls + RGBA cutouts."""
+    from core.config import StoryboardConfig
+    from core.pricing_registry import PricingRegistry
+    from core.run_context import create_run_context, run_context_scope
+
+    panel_path = tmp_path / "panel_exchange.png"
+    panel_img = Image.new("RGB", (1280, 720), (255, 255, 255))
+    panel_img.paste((20, 90, 180), (120, 120, 460, 480))
+    panel_img.paste((200, 130, 20), (740, 140, 1120, 520))
+    panel_img.save(str(panel_path), format="PNG")
+
+    cfg = StoryboardConfig()
+    cfg.pricing.auto_fetch_online = False
+    cfg.sam.enabled = True
+    cfg.sam.api_url = "https://sam3.agy.run.app/predict"
+    pricing = PricingRegistry(
+        snapshot_path=Path("config/pricing_snapshot.json"),
+        auto_fetch_online=False,
+    )
+    ctx = create_run_context(
+        run_id="sam_groups_non_llm_test",
+        output_dir=tmp_path / "run_out",
+        config=cfg,
+        pricing_registry=pricing,
+    )
+
+    masks_by_group = {
+        "Central bank pillars": _regional_mask_b64((10, 10, 48, 52)),
+        "Currency flow arrows": _regional_mask_b64((72, 12, 114, 56)),
+        "Trader desk": _regional_mask_b64((52, 42, 68, 64)),
+    }
+    posted_groups: List[str] = []
+    session = MagicMock(spec=requests.Session)
+
+    def fake_post(_url: str, data: Dict[str, str], **_kwargs: Any) -> MagicMock:
+        grp = data["prompt"]
+        posted_groups.append(grp)
+        resp = MagicMock(spec=requests.Response)
+        resp.status_code = 200
+        resp.json.return_value = {
+            "masks_base64": [masks_by_group.get(grp, _regional_mask_b64((20, 20, 40, 40)))]
+        }
+        return resp
+
+    session.post.side_effect = fake_post
+    guard_client = MagicMock()
+    guard_client.models.generate_content.side_effect = AssertionError("LLM must NOT be called!")
+    ticks = iter([50.0, 50.85])
+
+    out_dir = tmp_path / "seg_out"
+    with (
+        run_context_scope(ctx),
+        patch("tools.utils.client", guard_client),
+        patch(
+            "tools.segmentation_tool.identify_coarse_drawing_groups",
+            side_effect=AssertionError("sam3_group_identifier LLM must NOT run!"),
+        ),
+        patch("tools.segmentation_tool.time.monotonic", side_effect=lambda: next(ticks, 50.85)),
+    ):
+        res = segment_panel_with_groups(
+            image_path=str(panel_path),
+            semantic_groups=[
+                "whiteboard",
+                "Central bank pillars",
+                "central bank pillars",
+                "Currency flow arrows",
+                "Trader desk",
+                "Group 4",
+                "Group 5",
+                "Group 6 should be capped",
+            ],
+            output_dir=str(out_dir),
+            config=cfg,
+            scene_id="scene_1",
+            subscene_id="part_1_sub_1",
+            session=session,
+            token_cache=CloudRunTokenCache(clock=lambda: 100.0),
+            token_fetcher=lambda _aud: "tok-agy",
+            sleep_fn=lambda _d: None,
+        )
+
+    assert res["status"] == "success"
+    assert len(res["groups"]) == 5
+    assert "whiteboard" not in [g.lower() for g in res["groups"]]
+    assert "Group 6 should be capped" not in res["groups"]
+    assert len(posted_groups) == 5
+
+    # seg_metadata.json + RGBA cutouts saved cleanly
+    assert os.path.isfile(res["seg_metadata_path"])
+    assert os.path.basename(res["seg_metadata_path"]) == "seg_metadata.json"
+    saved_meta = json.loads(Path(res["seg_metadata_path"]).read_text(encoding="utf-8"))
+    assert saved_meta["status"] == "success"
+    assert res["layers_mode"] == "sam_layers"
+    assert len(res["layers"]) >= 2
+    assert os.path.isfile(res["backdrop_path"])
+    for layer in res["layers"]:
+        assert os.path.isfile(layer["path"])
+        with Image.open(layer["path"]) as cutout:
+            assert cutout.mode == "RGBA"
+
+    # Strictly ZERO LLM calls/tokens; GPU seconds recorded with scene attribution!
+    guard_client.models.generate_content.assert_not_called()
+    report = ctx.ledger.build_cost_report()
+    assert report.totals.prompt_tokens == 0
+    assert report.totals.output_tokens == 0
+    assert report.totals.thoughts_tokens == 0
+    assert report.totals.sam3_gpu_seconds == 0.85
+    assert "scene_1" in report.by_scene
+    assert "part_1_sub_1" in report.by_subscene
+
+
+def test_segment_panel_with_groups_disabled_produces_single_layer_metadata(tmp_path: Path) -> None:
+    from core.config import StoryboardConfig
+
+    panel_path = _create_panel_png(tmp_path / "panel_disabled.png", width=1280, height=720)
+    cfg = StoryboardConfig()
+    cfg.sam.enabled = False
+    session = MagicMock(spec=requests.Session)
+
+    res = segment_panel_with_groups(
+        image_path=str(panel_path),
+        semantic_groups=["Hero", "Chart"],
+        output_dir=str(tmp_path / "seg_disabled"),
+        config=cfg,
+        session=session,
+    )
+
+    assert res["status"] == "disabled"
+    assert res["segmentation_json_path"] is None
+    assert res["layers_mode"] == "single_layer"
+    assert len(res["layers"]) == 1
+    assert os.path.isfile(res["seg_metadata_path"])
+    assert os.path.isfile(res["layers"][0]["path"])
+    session.post.assert_not_called()

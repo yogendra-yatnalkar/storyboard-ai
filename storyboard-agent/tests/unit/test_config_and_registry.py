@@ -77,25 +77,48 @@ class TestStoryboardConfig:
         assert cfg.image_gen.proactive_svg_callouts is True
         assert cfg.image_gen.zero_text_in_image_gen is True
         assert cfg.image_gen.svg_overlay_stage == "post_video"
+        assert cfg.image_gen.defer_svg_to_master is True
         assert cfg.models.tts == "gemini-3.8-flash-tts"
+        assert cfg.tts.dual_voice_enabled is True
         assert cfg.tts.voice == "Sulafat"
+        assert cfg.tts.secondary_voice == "Puck"
+        assert cfg.tts.primary_speaker == "Host"
+        assert cfg.tts.secondary_speaker == "CoHost"
+        assert cfg.tts.target_wpm == 112
+        assert cfg.tts.speaking_rate == pytest.approx(0.88)
         assert cfg.tts.single_pass_scene_narration is True
         alt_tts_cfg = cfg.with_overrides(
-            {"models.tts": "gemini-3.8-flash-lite-tts", "tts.voice": "Aoede"}
+            {
+                "models.tts": "gemini-3.8-flash-lite-tts",
+                "tts.voice": "Aoede",
+                "tts.secondary_voice": "Fenrir",
+                "tts.dual_voice_enabled": False,
+                "tts.speaking_rate": 0.95,
+            }
         )
         assert alt_tts_cfg.models.tts == "gemini-3.8-flash-lite-tts"
         assert alt_tts_cfg.tts.voice == "Aoede"
+        assert alt_tts_cfg.tts.secondary_voice == "Fenrir"
+        assert alt_tts_cfg.tts.dual_voice_enabled is False
+        assert alt_tts_cfg.tts.speaking_rate == pytest.approx(0.95)
         assert cfg.models.transcribe == "gemini-transcribe-1"
         assert cfg.models.video_gen == "gemini-omni-1.2-flash"
         assert cfg.models.bgm == "lyria-3.5"
 
         assert cfg.video_gen.enabled is True
         assert cfg.video_gen.provider == "gemini_omni"
-        assert cfg.video_gen.scope == "all_panels"
+        assert cfg.video_gen.scope == "agent_selective"
+        assert cfg.with_overrides({"video_gen.scope": "all_panels"}).video_gen.scope == "all_panels"
         assert cfg.with_overrides({"video_gen.scope": "climax"}).video_gen.scope == "climax"
         assert cfg.video_gen.resolution == "360p"
+        assert cfg.video_gen.hero_resolution == "720p"
+        assert cfg.video_gen.action_resolution == "360p"
         assert cfg.video_gen.upscale_to_720p is True
         assert cfg.video_gen.max_calls_per_subscene == 1
+        assert cfg.video_gen.max_omni_ratio == pytest.approx(0.12)
+        assert cfg.video_gen.max_hero_clips_per_video == 2
+        assert cfg.video_gen.max_action_clips_per_video == 2
+        assert cfg.video_gen.guarantee_opening_hook_omni is True
         assert cfg.video_gen.duration_seconds == 5
         assert cfg.video_gen.duration_str == "5s"
         assert cfg.video_gen.use_motion_first_frame_for_drawing is True
@@ -108,24 +131,38 @@ class TestStoryboardConfig:
 
         assert cfg.liveliness.enabled is True
         assert cfg.liveliness.model == "gemini-4-neon"
+        assert cfg.with_overrides({"liveliness.model": "gemini-4-helium"}).liveliness.model == "gemini-4-helium"
         assert cfg.liveliness.thinking_level == "medium"
         assert cfg.liveliness.backend == "canvas_2d"
+        assert cfg.liveliness.use_motion_primitives_library is True
         assert cfg.liveliness.max_static_hold_sec == pytest.approx(1.5)
         assert cfg.liveliness.fps == 24
         assert cfg.liveliness.max_codegen_retries == 2
         assert cfg.liveliness.max_canvas_duration_sec == pytest.approx(12.0)
 
-        assert cfg.bgm.enabled is True
+        assert cfg.bgm.enabled is False
         assert cfg.bgm.duck_volume_db == pytest.approx(-22.0)
+        assert cfg.bgm.library_mode == "reuse_or_generate"
+        assert cfg.bgm.procedural_music_enabled is True
+        assert cfg.bgm.procedural_music_volume_db == pytest.approx(-22.0)
+        assert cfg.bgm.music_library_dir == "assets/bgm_library"
 
         assert cfg.audio.enable_mastering is True
         assert cfg.audio.enable_marker_foley is True
         assert cfg.audio.marker_foley_volume_db == pytest.approx(-24.0)
+        assert cfg.audio.enable_sfx_library is True
+        assert cfg.audio.sfx_library_dir == "assets/sfx_library"
+        assert cfg.audio.enable_ambient_bed is True
+        assert cfg.audio.ambient_bed_volume_db == pytest.approx(-28.0)
+        assert cfg.audio.enable_transition_whoosh is True
+        assert cfg.audio.enable_callout_pop is True
+        assert cfg.audio.enable_chapter_swell is True
 
         assert cfg.draw.style == "ink_stroke"
 
         assert cfg.subtitles.word_pop_enabled is True
         assert cfg.subtitles.words_per_chunk == 4
+        assert cfg.subtitles.translated_word_pop is True
 
         assert cfg.intro_outro.enabled is True
         assert cfg.intro_outro.intro_duration_sec == pytest.approx(2.5)
@@ -199,6 +236,40 @@ class TestStoryboardConfig:
         assert cfg.video_gen.resolution == "360p"  # From dotted runtime override
         assert cfg.budget.max_run_usd == 12.5  # From nested runtime override
         assert "gemini_api_key" not in cfg.safe_dump()
+
+        # RV6 flat env overrides
+        cfg_rv6_env = load_config(
+            yaml_path=yaml_file,
+            env={
+                "STORYBOARD_DUAL_VOICE": "false",
+                "STORYBOARD_TTS_SECONDARY_VOICE": "Aoede",
+                "STORYBOARD_TTS_SPEAKING_RATE": "0.92",
+                "STORYBOARD_PROCEDURAL_MUSIC": "false",
+                "STORYBOARD_GUARANTEE_OPENING_HOOK": "false",
+            },
+            load_dotenv_file=False,
+        )
+        assert cfg_rv6_env.tts.dual_voice_enabled is False
+        assert cfg_rv6_env.tts.secondary_voice == "Aoede"
+        assert cfg_rv6_env.tts.speaking_rate == pytest.approx(0.92)
+        assert cfg_rv6_env.bgm.procedural_music_enabled is False
+        assert cfg_rv6_env.video_gen.guarantee_opening_hook_omni is False
+
+        # RV7 flat env overrides
+        cfg_rv7_env = load_config(
+            yaml_path=yaml_file,
+            env={
+                "STORYBOARD_DEFER_SVG_TO_MASTER": "false",
+                "STORYBOARD_TRANSLATED_WORD_POP": "false",
+                "STORYBOARD_BGM_LIBRARY_MODE": "library_only",
+            },
+            load_dotenv_file=False,
+        )
+        assert cfg_rv7_env.image_gen.defer_svg_to_master is False
+        assert cfg_rv7_env.subtitles.translated_word_pop is False
+        assert cfg_rv7_env.bgm.library_mode == "library_only"
+        with pytest.raises(ValidationError):
+            StoryboardConfig.model_validate({"bgm": {"library_mode": "invalid_mode"}})
 
     def test_hard_invariants_enforced_by_pydantic(self) -> None:
         # max_calls_per_subscene hard ceiling <= 1
@@ -310,6 +381,44 @@ class TestStoryboardConfig:
             StoryboardConfig.model_validate({"intro_outro": {"intro_duration_sec": 0.0}})
         with pytest.raises(ValidationError):
             StoryboardConfig.model_validate({"intro_outro": {"chime_volume_db": 5.0}})
+
+        # RV4 VideoGenConfig, LivelinessConfig, and AudioConfig overrides & validation
+        cfg_rv4 = cfg_default.with_overrides(
+            {
+                "video_gen.hero_resolution": "360p",
+                "video_gen.action_resolution": "720p",
+                "video_gen.max_omni_ratio": 0.4,
+                "video_gen.max_hero_clips_per_video": 2,
+                "video_gen.max_action_clips_per_video": 3,
+                "liveliness.use_motion_primitives_library": False,
+                "audio.enable_sfx_library": False,
+                "audio.sfx_library_dir": "custom/sfx",
+                "audio.enable_ambient_bed": False,
+                "audio.ambient_bed_volume_db": -32.0,
+                "audio.enable_transition_whoosh": False,
+                "audio.enable_callout_pop": False,
+                "audio.enable_chapter_swell": False,
+            }
+        )
+        assert cfg_rv4.video_gen.hero_resolution == "360p"
+        assert cfg_rv4.video_gen.action_resolution == "720p"
+        assert cfg_rv4.video_gen.max_omni_ratio == pytest.approx(0.4)
+        assert cfg_rv4.video_gen.max_hero_clips_per_video == 2
+        assert cfg_rv4.video_gen.max_action_clips_per_video == 3
+        assert cfg_rv4.liveliness.use_motion_primitives_library is False
+        assert cfg_rv4.audio.enable_sfx_library is False
+        assert cfg_rv4.audio.sfx_library_dir == "custom/sfx"
+        assert cfg_rv4.audio.enable_ambient_bed is False
+        assert cfg_rv4.audio.ambient_bed_volume_db == pytest.approx(-32.0)
+        assert cfg_rv4.audio.enable_transition_whoosh is False
+        assert cfg_rv4.audio.enable_callout_pop is False
+        assert cfg_rv4.audio.enable_chapter_swell is False
+        with pytest.raises(ValidationError):
+            StoryboardConfig.model_validate({"video_gen": {"max_omni_ratio": 1.5}})
+        with pytest.raises(ValidationError):
+            StoryboardConfig.model_validate({"video_gen": {"hero_resolution": "4K"}})
+        with pytest.raises(ValidationError):
+            StoryboardConfig.model_validate({"audio": {"ambient_bed_volume_db": 5.0}})
 
     @pytest.mark.parametrize(
         ("instruction", "explicit", "expected"),
@@ -451,20 +560,45 @@ class TestModelCapabilityRegistry:
         assert legacy_config.PANELS_PER_SCENE == 4
         assert legacy_config.ENABLE_VEO is True
         assert legacy_config.VIDEO_PROVIDER == "gemini_omni"
-        assert legacy_config.VEO_SCOPE == "all_panels"
+        assert legacy_config.VEO_SCOPE == "agent_selective"
+        assert legacy_config.HERO_VIDEO_RESOLUTION == "720p"
+        assert legacy_config.ACTION_VIDEO_RESOLUTION == "360p"
+        assert legacy_config.MAX_OMNI_RATIO == pytest.approx(0.12)
+        assert legacy_config.MAX_HERO_CLIPS_PER_VIDEO == 2
+        assert legacy_config.MAX_ACTION_CLIPS_PER_VIDEO == 2
+        assert legacy_config.GUARANTEE_OPENING_HOOK_OMNI is True
         assert legacy_config.ENABLE_LIVELINESS is True
         assert legacy_config.LIVELINESS_MODEL == "gemini-4-neon"
         assert legacy_config.LIVELINESS_THINKING_LEVEL == "medium"
+        assert legacy_config.USE_MOTION_PRIMITIVES_LIBRARY is True
         assert legacy_config.LIVELINESS_FPS == 24
         assert legacy_config.PROACTIVE_SVG_CALLOUTS is True
         assert legacy_config.ZERO_TEXT_IN_IMAGE_GEN is True
         assert legacy_config.SVG_OVERLAY_STAGE == "post_video"
-        assert legacy_config.ENABLE_BGM is True
+        assert legacy_config.DEFER_SVG_TO_MASTER is True
+        assert legacy_config.ENABLE_BGM is False
         assert legacy_config.BGM_DUCK_VOLUME_DB == pytest.approx(-22.0)
+        assert legacy_config.BGM_LIBRARY_MODE == "reuse_or_generate"
+        assert legacy_config.PROCEDURAL_MUSIC_ENABLED is True
+        assert legacy_config.PROCEDURAL_MUSIC_VOLUME_DB == pytest.approx(-22.0)
+        assert legacy_config.MUSIC_LIBRARY_DIR == "assets/bgm_library"
+        assert legacy_config.DUAL_VOICE_ENABLED is True
+        assert legacy_config.SECONDARY_TTS_VOICE == "Puck"
+        assert legacy_config.PRIMARY_SPEAKER_NAME == "Host"
+        assert legacy_config.SECONDARY_SPEAKER_NAME == "CoHost"
+        assert legacy_config.TTS_TARGET_WPM == 112
+        assert legacy_config.TTS_SPEAKING_RATE == pytest.approx(0.88)
         assert legacy_config.SINGLE_PASS_SCENE_NARRATION is True
         assert legacy_config.ENABLE_AUDIO_MASTERING is True
         assert legacy_config.ENABLE_MARKER_FOLEY is True
         assert legacy_config.MARKER_FOLEY_VOLUME_DB == pytest.approx(-24.0)
+        assert legacy_config.ENABLE_SFX_LIBRARY is True
+        assert legacy_config.SFX_LIBRARY_DIR == "assets/sfx_library"
+        assert legacy_config.ENABLE_AMBIENT_BED is True
+        assert legacy_config.AMBIENT_BED_VOLUME_DB == pytest.approx(-28.0)
+        assert legacy_config.ENABLE_TRANSITION_WHOOSH is True
+        assert legacy_config.ENABLE_CALLOUT_POP is True
+        assert legacy_config.ENABLE_CHAPTER_SWELL is True
         assert legacy_config.DRAW_STYLE == "ink_stroke"
         assert legacy_config.SCENE_TRANSITION == "fadewhite"
         assert legacy_config.SCENE_TRANSITION_SEC == pytest.approx(0.45)
@@ -472,6 +606,7 @@ class TestModelCapabilityRegistry:
         assert legacy_config.SCENE_BREATH_SEC == pytest.approx(0.65)
         assert legacy_config.WORD_POP_SUBTITLES is True
         assert legacy_config.SUBTITLES_WORDS_PER_CHUNK == 4
+        assert legacy_config.TRANSLATED_WORD_POP is True
         assert legacy_config.ENABLE_INTRO_OUTRO is True
         assert legacy_config.INTRO_DURATION_SEC == pytest.approx(2.5)
         assert legacy_config.OUTRO_DURATION_SEC == pytest.approx(3.0)
@@ -518,6 +653,7 @@ class TestManifestAndRunContext:
                 )
             ],
             artifacts=RunArtifacts(
+                svg_overlays_path=str(tmp_path / "svg_overlays.json"),
                 master_clean_video_path=str(tmp_path / "master_clean.mp4"),
                 master_subtitled_videos={"english": str(tmp_path / "master_subtitled_english.mp4")},
                 subtitles_srt={"english": str(tmp_path / "subtitles_english.srt")},

@@ -1,0 +1,12 @@
+{
+  "name": "storyboard-studio",
+  "displayName": "Storyboard AI Studio",
+  "description": "End-to-end whiteboard documentary & explainer video production studio featuring human dual-voice Host/CoHost dialogue, $0 code-composed musical soundtracks, hook-first ultra-lean Omni motion (<=12%), swappable multilingual SVG callouts with translated word-pop subtitles, and bespoke Neon Canvas 2D/SVG/WebGL animations paired with local Stdio MCP rendering tools.",
+  "version": "1.2.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Create a 3-minute whiteboard explainer video about how UPI instant payments settle in real time.",
+    "Turn the PDF and photos in my local folder into a 5-minute full-bleed 16:9 whiteboard documentary with Hindi subtitles.",
+    "Translate my completed storyboard video in output/ into Marathi using the existing transcript without re-transcribing."
+  ]
+}

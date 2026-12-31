@@ -31,6 +31,8 @@ from tools import reference_evaluator, reference_search
 from tools.reference_search import (
     ReferenceCandidate,
     build_contact_sheet,
+    build_reference_contact_sheet,
+    download_reference_images,
     download_winner_with_fallback,
     extract_og_images,
     fetch_thumbnails_concurrently,
@@ -653,3 +655,126 @@ def test_reference_selector_records_usage_and_free_search_in_run_cost_ledger(tmp
     assert report.totals.thoughts_tokens == 85
     assert report.totals.free_search_queries == 1
     assert report.total_cost_usd > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 5. RV5 Non-LLM Contact Sheet & WebP/RGBA/CMYK -> RGB PNG Normalization
+# ---------------------------------------------------------------------------
+
+def test_download_normalizes_webp_rgba_and_cmyk_to_rgb_png(tmp_path: Path) -> None:
+    webp_buf = io.BytesIO()
+    Image.new("RGB", (420, 320), (30, 120, 210)).save(webp_buf, format="WEBP")
+    webp_bytes = webp_buf.getvalue()
+
+    rgba_img = Image.new("RGBA", (360, 280), (0, 0, 0, 0))
+    rgba_img.paste((220, 40, 40, 255), (100, 80, 260, 200))
+    rgba_buf = io.BytesIO()
+    rgba_img.save(rgba_buf, format="PNG")
+    rgba_bytes = rgba_buf.getvalue()
+
+    cmyk_buf = io.BytesIO()
+    Image.new("CMYK", (400, 300), (0, 180, 200, 0)).save(cmyk_buf, format="JPEG")
+    cmyk_bytes = cmyk_buf.getvalue()
+
+    payloads = {
+        "https://cdn.example.com/photo.webp": webp_bytes,
+        "https://cdn.example.com/transparent.png": rgba_bytes,
+        "https://cdn.example.com/print_cmyk.jpg": cmyk_bytes,
+    }
+
+    session = MagicMock(spec=requests.Session)
+    session.get.side_effect = lambda url, **_kw: _mock_http_response(200, content=payloads[url])
+
+    items = download_reference_images(
+        list(payloads.keys()),
+        output_dir=str(tmp_path),
+        query="Bretton Woods",
+        session=session,
+        max_refs=3,
+    )
+
+    assert len(items) == 3
+    for item in items:
+        assert item["image_path"].endswith(".png")
+        with Image.open(item["image_path"]) as img:
+            assert img.format == "PNG"
+            assert img.mode == "RGB"
+            assert img.size[0] >= 200 and img.size[1] >= 200
+
+    # Verify transparent corner of RGBA image composited cleanly onto pure white #FFFFFF
+    with Image.open(items[1]["image_path"]) as norm_rgba:
+        assert norm_rgba.getpixel((5, 5)) == (255, 255, 255)
+
+
+def test_build_reference_contact_sheet_png_zero_llm_calls(tmp_path: Path) -> None:
+    from core.config import StoryboardConfig
+    from core.pricing_registry import PricingRegistry
+    from core.run_context import create_run_context, run_context_scope
+
+    cfg = StoryboardConfig()
+    cfg.pricing.auto_fetch_online = False
+    pricing = PricingRegistry(
+        snapshot_path=Path("config/pricing_snapshot.json"),
+        auto_fetch_online=False,
+    )
+    ctx = create_run_context(
+        run_id="ref_sheet_non_llm_test",
+        output_dir=tmp_path / "run_out",
+        config=cfg,
+        pricing_registry=pricing,
+    )
+
+    cands = [
+        ReferenceCandidate(
+            image_url=f"https://cdn.example.com/ref_{idx}.jpg",
+            thumbnail_url=f"https://cdn.example.com/thumb_{idx}.jpg",
+            title=f"Currency Hall #{idx}",
+            width=1024,
+            height=768,
+            engine="ddgs_bing" if idx % 2 else "openverse",
+        )
+        for idx in range(1, 7)
+    ]
+
+    session = MagicMock(spec=requests.Session)
+    session.get.return_value = _mock_http_response(200, content=_jpeg_bytes(320, 240))
+    guard_client = MagicMock()
+    guard_client.models.generate_content.side_effect = AssertionError("LLM must NOT be called!")
+
+    with (
+        run_context_scope(ctx),
+        patch("tools.utils.client", guard_client),
+        patch("tools.reference_search.search_reference_candidates", return_value=cands),
+    ):
+        res = build_reference_contact_sheet(
+            query="Bretton Woods 1944 conference",
+            output_dir=str(tmp_path / "sheets"),
+            max_candidates=6,
+            config=cfg,
+            session=session,
+        )
+
+    assert res["status"] == "success"
+    assert res["query"] == "Bretton Woods 1944 conference"
+    assert res["contact_sheet_path"] is not None
+    assert res["contact_sheet_path"].endswith(".png")
+    with Image.open(res["contact_sheet_path"]) as sheet_img:
+        assert sheet_img.format == "PNG"
+        assert sheet_img.mode == "RGB"
+        assert sheet_img.size[0] > 600 and sheet_img.size[1] > 400
+
+    assert len(res["candidates"]) == 6
+    first = res["candidates"][0]
+    assert first["index"] == 1
+    assert first["url"] == "https://cdn.example.com/ref_1.jpg"
+    assert first["title"] == "Currency Hall #1"
+    assert first["width"] == 1024
+    assert first["height"] == 768
+    assert first["source"] == "ddgs_bing"
+
+    # Strictly ZERO LLM API calls and $0.00 spend!
+    guard_client.models.generate_content.assert_not_called()
+    report = ctx.ledger.build_cost_report()
+    assert report.total_cost_usd == 0.0
+    assert report.totals.prompt_tokens == 0
+    assert report.totals.free_search_queries == 1

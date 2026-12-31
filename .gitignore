@@ -151,8 +151,11 @@ output/
 **/output/
 storyboard-agent/output/
 storyboard-agent/spikes/outputs/
+spikes/outputs/
 assets/bgm_library/*.mp3
 assets/bgm_library/*.wav
+assets/bgm_library/library.json
+assets/sfx_library/library.json
 **/*.mp3
 **/*.wav
 **/*.mp4

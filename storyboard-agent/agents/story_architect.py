@@ -146,6 +146,10 @@ class SubScenePlan(BaseModel):
     subscene_number: int = Field(ge=1)
     narration: str
     visual_description: str
+    speaker: str = "Host"
+    voice_style: str = ""
+    speaking_pace: str = "normal"
+    story_device: str = "explainer"
     text_callout: Optional[TextCalloutSpec] = None
     is_motion_candidate: bool = False
     motion_prompt: str = ""
@@ -160,6 +164,10 @@ class SubScenePlan(BaseModel):
             "subscene_number": self.subscene_number,
             "narration": self.narration,
             "visual_description": self.visual_description,
+            "speaker": self.speaker,
+            "voice_style": self.voice_style,
+            "speaking_pace": self.speaking_pace,
+            "story_device": self.story_device,
             "is_veo_candidate": self.is_motion_candidate,
             "is_motion_candidate": self.is_motion_candidate,
             "veo_motion_prompt": self.motion_prompt,
@@ -173,7 +181,7 @@ class SubScenePlan(BaseModel):
 
 
 class ScenePlanItem(BaseModel):
-    """One storyboard scene (typically rendered as a 3x2 = 6-panel 2K grid)."""
+    """One storyboard scene (typically rendered as a 2x2 or 3x2 2K grid)."""
 
     part_number: int = Field(ge=1)
     scene_id: str = ""
@@ -181,6 +189,7 @@ class ScenePlanItem(BaseModel):
     synopsis: str = ""
     execution_group: int = Field(default=1, ge=1)
     use_prev_scene_ref: bool = False
+    music_mood: str = "curious_explainer"
     selective_colors: List[str] = Field(default_factory=lambda: ["crimson red", "warm gold"])
     search_queries: List[str] = Field(default_factory=list)
     local_asset_refs: List[str] = Field(default_factory=list)
@@ -203,6 +212,7 @@ class ScenePlanItem(BaseModel):
             "synopsis": self.synopsis,
             "execution_group": self.execution_group,
             "use_prev_scene_ref": self.use_prev_scene_ref,
+            "music_mood": self.music_mood,
             "selective_colors": list(self.selective_colors),
             "search_queries": list(self.search_queries),
             "local_asset_refs": list(self.local_asset_refs),
@@ -296,6 +306,52 @@ def is_personal_or_local_subject(
         ):
             return True
     return False
+
+
+_DURATION_MINUTES_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(?:-\s*)?(?:minutes?|mins?)\b",
+    re.IGNORECASE,
+)
+_DURATION_SECONDS_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(?:-\s*)?(?:seconds?|secs?)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_requested_duration_minutes(user_prompt: str) -> Optional[float]:
+    """Parse an explicit requested video duration (in minutes) from ``user_prompt``."""
+    text = (user_prompt or "").strip()
+    if not text:
+        return None
+    min_match = _DURATION_MINUTES_RE.search(text)
+    if min_match:
+        val = float(min_match.group(1))
+        if val > 0.0:
+            return round(val, 2)
+    sec_match = _DURATION_SECONDS_RE.search(text)
+    if sec_match:
+        val_sec = float(sec_match.group(1))
+        if val_sec >= 15.0:
+            return round(val_sec / 60.0, 2)
+    return None
+
+
+def compute_target_scene_count(
+    duration_minutes: float,
+    *,
+    panels_per_scene: int = 4,
+    target_wpm: int = 112,
+    words_per_panel: int = 29,
+) -> tuple[int, int]:
+    """Auto-size ``(scenes, total_panels)`` within ±15% at calm ``112 WPM``."""
+    eff_panels = max(1, int(panels_per_scene))
+    eff_wpm = max(60, int(target_wpm))
+    eff_words = max(12, int(words_per_panel))
+    sec_per_panel = (eff_words / float(eff_wpm)) * 60.0  # ~15.5s/panel at 112 WPM
+    sec_per_scene = max(10.0, sec_per_panel * eff_panels)  # ~62s per 2x2 chapter
+    raw_scenes = max(1, int(round((max(0.25, float(duration_minutes)) * 60.0) / sec_per_scene)))
+    clamped_scenes = min(20, raw_scenes)
+    return clamped_scenes, clamped_scenes * eff_panels
 
 
 def _filter_blind_personal_queries(
@@ -564,11 +620,29 @@ def _assemble_multimodal_prompt(
 ) -> List[Any]:
     grid_layout = getattr(cfg.image_gen, "grid_layout", None) or f"{cfg.image_gen.grid_cols}x{cfg.image_gen.grid_rows}"
     panels_per_scene = max(1, int(cfg.image_gen.panels_per_scene))
-    parts_directive = (
-        f"Divide the narrative into exactly {num_parts} chronological scenes."
-        if num_parts and num_parts > 0
-        else "Dynamically determine the optimal number of chronological scenes (typically 2-4 scenes)."
-    )
+    target_wpm = int(getattr(cfg.tts, "target_wpm", 112) or 112)
+    requested_dur_min = parse_requested_duration_minutes(user_prompt)
+    if num_parts and num_parts > 0:
+        parts_directive = f"Divide the narrative into exactly {num_parts} chronological scenes."
+    elif requested_dur_min is not None:
+        sized_scenes, sized_panels = compute_target_scene_count(
+            requested_dur_min,
+            panels_per_scene=panels_per_scene,
+            target_wpm=target_wpm,
+        )
+        parts_directive = (
+            f"TARGET DURATION & DEPTH SIZING ({requested_dur_min:g}-minute request): Auto-size "
+            f"the narrative to {sized_scenes} chronological scenes ({sized_panels} panels) so "
+            f"spoken runtime lands within ±15% of {requested_dur_min:g} minutes at calm "
+            f"{target_wpm} WPM (~24-34 words/panel, ~15s/panel)."
+        )
+    else:
+        parts_directive = (
+            "TARGET DURATION & DEPTH SIZING: Dynamically determine the optimal number of "
+            "chronological scenes (typically 2-4 scenes; if the user specifies a target length "
+            f"such as 'detailed 10-minute video', auto-size chapters/panels within ±15% at calm "
+            f"{target_wpm} WPM)."
+        )
     personal_rule = (
         "CRITICAL LOCAL-FIRST PRIVACY RULE: This request involves a personal/local subject. "
         "Do NOT put personal names/relatives into search_queries. Reference local files in local_asset_refs "
@@ -579,15 +653,41 @@ def _assemble_multimodal_prompt(
             "concise search_queries per scene."
         )
     )
+    dual_voice_on = bool(getattr(cfg.tts, "dual_voice_enabled", True)) and ingestion.script_editable
+    primary_spk = str(getattr(cfg.tts, "primary_speaker", "Host") or "Host")
+    secondary_spk = str(getattr(cfg.tts, "secondary_speaker", "CoHost") or "CoHost")
+    dual_voice_rule = (
+        f"TWO-VOICE NATURAL DIALOGUE (ACTIVE): Alternate `{primary_spk}` (warm, unhurried cafe "
+        f"storyteller) and `{secondary_spk}` (curious everyday friend asking ELI5 questions & "
+        "dropping witty observations) naturally across beats! Populate per-beat `speaker`, "
+        "`voice_style` (e.g. 'warm playful cafe storyteller', 'curious slightly baffled friend, "
+        "relaxed pace', 'calm crystal-clear teacher', 'cheerful rhythmic poetic rhyme'), "
+        "`speaking_pace` ('slow'|'normal'|'energetic'), and `story_device` "
+        "('hook'|'anecdote'|'eli5_question'|'explainer'|'poem'|'takeaway')."
+        if dual_voice_on
+        else (
+            f"SINGLE-VOICE DELIVERY: Use `speaker: \"{primary_spk}\"` with distinct per-beat "
+            "`voice_style` and `speaking_pace` modulation."
+        )
+    )
     verbatim_rule = (
         "CRITICAL VERBATIM LOCK: script_editable=False. Preserve exact spoken text with zero edits."
         if not ingestion.script_editable
         else (
-            "Craft natural, spoken-first human storytelling narration (written for the ear, not a "
-            "textbook): keep each sub-scene punchy at ~16-24 words (~8-12s spoken TTS), use natural "
-            "contractions (like \"didn't\", \"that's\", \"you'd\"), conversational hooks, and varied "
-            "sentence rhythm so narration stays lively and tightly paced with hand-drawing and motion. "
-            "Never write stiff academic prose."
+            "ZERO-JARGON 'CAFE FRIEND' & HUMAN STORYTELLING VARIETY:\n"
+            "- NEVER assume the viewer knows technical terms (like 'foreign exchange market', "
+            "'bid-ask spread', 'inflation', or 'central bank') — introduce EVERY new concept "
+            "with a crisp 1-line everyday analogy first!\n"
+            "- Weave in funny relatable anecdotes, natural 2-voice banter, and optional catchy "
+            "4-line poems/rhymes (`story_device: 'poem'`) for memorable rules.\n"
+            "- Keep narration calm, warm, spoken-first, and digestible at **24-34 conversational "
+            "words per panel** (~12-16s spoken TTS at relaxed 0.88x cadence) using natural "
+            "contractions and inline `<short pause>`, `<breath>`, `<chuckle>` cues — NEVER "
+            "robotic textbook dumps!\n"
+            "- CLOSE EVERY 'WHY NOT?' CAUSAL LOOP: Whenever contrasting competing options, "
+            "policies, or regimes (e.g., Fixed Peg like UAE/HKD vs. Free Float like JPY/USD vs. "
+            "Managed Float), ALWAYS explicitly explain the real-world trade-off AND answer why "
+            "a country or actor cannot trivially adopt the alternative!"
         )
     )
     audio_rule = (
@@ -612,6 +712,7 @@ def _assemble_multimodal_prompt(
         f"MODALITY: {ingestion.modality.value}\n"
         f"{parts_directive}\n"
         f"{personal_rule}\n"
+        f"{dual_voice_rule}\n"
         f"{verbatim_rule}\n"
         f"{audio_rule}\n"
         f"{non_english_rule}\n\n"
@@ -632,11 +733,18 @@ def _assemble_multimodal_prompt(
         "prior scene; otherwise set `use_prev_scene_ref: false` and assign shared `execution_group` "
         "integers for parallelizable scenes.\n"
         f"- Assign exactly {panels_per_scene} sub-scenes per scene ({grid_layout} full-bleed 16:9 grid).\n"
+        "- MANDATORY GLUED OPENING HOOK: Scene 1 Panel 1 (`part_number: 1, subscene_number: 1`) "
+        "MUST be an ultra-kinetic, vivid, action-oriented human/world scene (`is_motion_candidate: true`) "
+        "with a compelling `motion_prompt` so the viewer is glued in the first 5 seconds! NEVER start "
+        "Panel 1.1 with a static chart or dry textbook definition.\n"
         "- Set a concise, natural per-scene `voice_direction` (e.g. \"warm, curious human "
-        "storyteller, conversational pacing\") — brief delivery style only, never robotic rules.\n"
+        "storyteller, unhurried cafe pacing\") AND per-scene `music_mood` from "
+        "(`\"playful_anecdote\"`, `\"curious_explainer\"`, `\"dramatic_tension\"`, "
+        "`\"warm_uplifting\"`, `\"rhythmic_poem\"`) to drive the $0.00 procedural soundtrack.\n"
         "- Include a brief instrumental `bgm_mood_prompt` matching the story's emotional atmosphere.\n"
-        "- Mark at most 1 climax sub-scene per scene with `is_motion_candidate: true` and a concise "
-        "`motion_prompt` for short AI video motion.\n\n"
+        "- Keep Omni AI video ultra-lean: mark Panel 1.1 (`is_motion_candidate: true`) plus at most "
+        "1-3 other true organic climax panels across the ENTIRE video (`<= 12%` of total panels); "
+        "leave charts, diagrams, and calm beats `is_motion_candidate: false` for crisp Neon Canvas 2D.\n\n"
         f"LOCAL VISUAL REFERENCES AVAILABLE: {json.dumps(ingestion.visual_references)}\n"
         f"RESEARCH NOTES:\n{research_notes or 'None (local-first or self-contained).'}\n\n"
         "Return STRICTLY valid JSON matching this schema:\n"
@@ -657,18 +765,23 @@ def _assemble_multimodal_prompt(
         '      "synopsis": "Concise summary",\n'
         '      "execution_group": 1,\n'
         '      "use_prev_scene_ref": false,\n'
+        '      "music_mood": "playful_anecdote",\n'
         f'      "selective_colors": ["{default_cb.primary_name}", "{default_cb.secondary_name}"],\n'
         '      "search_queries": [],\n'
         '      "local_asset_refs": [],\n'
         '      "visual_cues": "Clear negative space, whiteboard ink",\n'
-        '      "voice_direction": "warm, curious human storyteller, conversational pacing",\n'
+        '      "voice_direction": "warm, unhurried cafe storyteller, conversational pacing",\n'
         '      "subscenes": [\n'
         "        {\n"
         '          "subscene_number": 1,\n'
+        '          "speaker": "Host",\n'
+        '          "voice_style": "warm, playful, unhurried cafe storyteller",\n'
+        '          "speaking_pace": "normal",\n'
+        '          "story_device": "hook",\n'
         '          "narration": "...",\n'
         '          "visual_description": "...",\n'
         '          "text_callout": null,\n'
-        '          "is_motion_candidate": false,\n'
+        '          "is_motion_candidate": true,\n'
         '          "motion_prompt": ""\n'
         "        }\n"
         "      ]\n"
@@ -779,34 +892,57 @@ def _build_locked_scenes_deterministic(
             assert_verbatim_fidelity(source_text, all_beats, context="story_architect_verbatim")
         return scenes
 
-    # Creative default structure (offline / fallback)
+    # Creative default structure (offline / fallback) with RV6 Opening Hook + Dual-Voice Dialogue
     eff_parts = num_parts if num_parts and num_parts > 0 else 2
     topic_label = (user_prompt or "Storyboard Chronicle").strip()[:60]
     queries = [] if personal_subject else _extract_entities_from_text(user_prompt, limit=2)
     scenes = []
+    mood_cycle = ("playful_anecdote", "curious_explainer", "dramatic_tension", "warm_uplifting")
     for p_idx in range(1, eff_parts + 1):
-        subscenes = [
-            SubScenePlan(
-                subscene_number=s_num,
-                narration=f"{topic_label}: Chapter {p_idx}, beat {s_num} unfolding in vivid detail.",
-                visual_description=(
-                    f"Whiteboard ink drawing with selective crimson accents for {topic_label}, "
-                    f"chapter {p_idx}, panel {s_num}."
-                ),
-                text_callout=(
-                    TextCalloutSpec(text=topic_label[:36].upper(), style="banner")
-                    if p_idx == 1 and s_num == 1
-                    else None
-                ),
-                is_motion_candidate=(s_num == eff_panels),
-                motion_prompt=(
-                    f"Subtle animated whiteboard motion for panel {p_idx}.{s_num}"
-                    if s_num == eff_panels
-                    else ""
-                ),
+        subscenes = []
+        for s_num in range(1, eff_panels + 1):
+            is_opening_hook = p_idx == 1 and s_num == 1
+            is_cohost = (s_num % 2) == 0
+            speaker = "CoHost" if is_cohost else "Host"
+            voice_style = (
+                "warm, playful, unhurried cafe storyteller"
+                if is_opening_hook
+                else (
+                    "curious, relatable everyday friend, relaxed pace"
+                    if is_cohost
+                    else "calm, slow, crystal-clear reassuring teacher"
+                )
             )
-            for s_num in range(1, eff_panels + 1)
-        ]
+            device = "hook" if is_opening_hook else ("eli5_question" if is_cohost else "explainer")
+            subscenes.append(
+                SubScenePlan(
+                    subscene_number=s_num,
+                    speaker=speaker,
+                    voice_style=voice_style,
+                    speaking_pace="normal" if is_opening_hook else "slow",
+                    story_device=device,
+                    narration=f"{topic_label}: Chapter {p_idx}, beat {s_num} unfolding in vivid detail.",
+                    visual_description=(
+                        f"Dramatic bustling opening whiteboard scene illustrating {topic_label} in action."
+                        if is_opening_hook
+                        else (
+                            f"Whiteboard ink drawing with selective crimson accents for {topic_label}, "
+                            f"chapter {p_idx}, panel {s_num}."
+                        )
+                    ),
+                    text_callout=(
+                        TextCalloutSpec(text=topic_label[:36].upper(), style="banner")
+                        if is_opening_hook
+                        else None
+                    ),
+                    is_motion_candidate=is_opening_hook,
+                    motion_prompt=(
+                        f"Sweeping lively whiteboard opening hook motion for {topic_label}"
+                        if is_opening_hook
+                        else ""
+                    ),
+                )
+            )
         scenes.append(
             ScenePlanItem(
                 part_number=p_idx,
@@ -814,6 +950,7 @@ def _build_locked_scenes_deterministic(
                 synopsis=f"Narrative progression for chapter {p_idx}.",
                 execution_group=1 if p_idx <= 2 else p_idx,
                 use_prev_scene_ref=p_idx > 1,
+                music_mood=mood_cycle[(p_idx - 1) % len(mood_cycle)],
                 local_asset_refs=local_refs,
                 search_queries=[] if personal_subject else queries,
                 subscenes=subscenes,
@@ -873,6 +1010,10 @@ def _parse_scenes_from_raw(
                     subscene_number=int(sub.get("subscene_number") or s_idx),
                     narration=str(sub.get("narration") or "").strip(),
                     visual_description=str(sub.get("visual_description") or "").strip(),
+                    speaker=str(sub.get("speaker") or "Host").strip() or "Host",
+                    voice_style=str(sub.get("voice_style") or "").strip(),
+                    speaking_pace=str(sub.get("speaking_pace") or "normal").strip() or "normal",
+                    story_device=str(sub.get("story_device") or "explainer").strip() or "explainer",
                     text_callout=callout,
                     is_motion_candidate=bool(
                         sub.get("is_motion_candidate", sub.get("is_veo_candidate", False))
@@ -903,6 +1044,7 @@ def _parse_scenes_from_raw(
                 synopsis=str(item.get("synopsis") or ""),
                 execution_group=max(1, int(item.get("execution_group") or p_num)),
                 use_prev_scene_ref=bool(item.get("use_prev_scene_ref", p_num > 1)),
+                music_mood=str(item.get("music_mood") or "curious_explainer").strip() or "curious_explainer",
                 selective_colors=list(item.get("selective_colors") or ["crimson red", "warm gold"]),
                 search_queries=queries,
                 local_asset_refs=l_refs,
@@ -972,6 +1114,15 @@ def build_story_architect_plan(
         ingestion_result.audio_locked if audio_locked is None else bool(audio_locked)
     )
     personal_subject = is_personal_or_local_subject(user_prompt, ingestion_result)
+    eff_num_parts = num_parts
+    if eff_num_parts is None and eff_script_editable and not eff_audio_locked:
+        req_dur = parse_requested_duration_minutes(user_prompt)
+        if req_dur is not None:
+            eff_num_parts, _ = compute_target_scene_count(
+                req_dur,
+                panels_per_scene=cfg.image_gen.panels_per_scene,
+                target_wpm=int(getattr(cfg.tts, "target_wpm", 112) or 112),
+            )
 
     eff_client = client if client is not None else utils.get_genai_client()
     model_id = cfg.models.director
@@ -1046,7 +1197,7 @@ def build_story_architect_plan(
         scenes = _build_locked_scenes_deterministic(
             user_prompt=user_prompt,
             ingestion=ingestion_result,
-            num_parts=num_parts,
+            num_parts=eff_num_parts,
             personal_subject=personal_subject,
             panels_per_scene=cfg.image_gen.panels_per_scene,
         )
@@ -1393,8 +1544,8 @@ def revise_production_plan_tool(
 
 
 STORY_ARCHITECT_INSTRUCTION = (
-    "You are StoryArchitectAgent (gemini-4-neon, xhigh thinking) for Storyboard AI v2.\n"
-    "WORKFLOW:\n"
+    "You are StoryArchitectAgent (gemini-4-neon, xhigh thinking) for Storyboard AI v2 (RV7).\n"
+    "WORKFLOW & HUMAN STORYTELLING INVARIANTS:\n"
     "1. ALWAYS call `ingest_inputs` and `inspect_local_asset` FIRST to catalog local folders, "
     "photos, audio tracks, and native PDFs (never lossily scrape PDFs).\n"
     "2. LOCAL-FIRST PRIVACY RULE: If the subject is personal/private/local (e.g. a user's "
@@ -1404,9 +1555,23 @@ STORY_ARCHITECT_INSTRUCTION = (
     "4. Resolve `target_language` dynamically from user instructions (default `english`).\n"
     "5. Lock `script_editable=False` for verbatim scripts/autobiographies/news and "
     "`audio_locked=True` for user-provided audio.\n"
-    "6. Call `estimate_plan_cost` to compute an upfront USD estimate before HITL review.\n"
-    "7. Persist the structured `ProductionPlan` via `save_production_plan_tool`, and on user "
-    "revision requests genuinely mutate the plan via `revise_production_plan_tool`."
+    "6. TARGET DURATION & DEPTH SIZING: Parse any requested length (e.g. 'detailed 10-minute video') "
+    "and auto-size chapters/panels within ±15% at calm 112 WPM (~24-34 words/panel).\n"
+    "7. MANDATORY GLUED OPENING HOOK: Scene 1 Panel 1 MUST be an ultra-kinetic, vivid, "
+    "action-oriented scene (`is_motion_candidate=True`) with a strong `motion_prompt` so the "
+    "viewer is hooked in the first 5 seconds.\n"
+    "8. TWO-VOICE CAFE-FRIEND STORYTELLING & DEEP CAUSALITY: When `script_editable=True`, "
+    "alternate `Host` and `CoHost` with explicit per-beat `voice_style` & `speaking_pace`; NEVER "
+    "use unexplained jargon (explain every new concept with a crisp 1-line everyday analogy first!); "
+    "weave relatable anecdotes, banter, and optional catchy 4-line poems/rhymes at calm 24-34 "
+    "words/panel with `<short pause>`, `<breath>`, `<chuckle>` cues, and assign per-scene "
+    "`music_mood`. CLOSE EVERY 'WHY NOT?' CAUSAL LOOP: whenever contrasting options (e.g., Fixed Peg "
+    "like UAE/HKD vs. Free Float like JPY/USD vs. Managed Float), explicitly explain the trade-off "
+    "and answer why a country cannot trivially adopt the alternative.\n"
+    "9. STRICT HITL GATE: Call `estimate_plan_cost`, persist via `save_production_plan_tool`, "
+    "and ALWAYS present the chapter outline, analogies, target duration, and upfront cost estimate "
+    "for human approval before paid media (unless `--auto-approve` or explicit 'skip plan confirmation'); "
+    "genuinely mutate the plan via `revise_production_plan_tool` on user feedback."
 )
 
 
@@ -1455,10 +1620,12 @@ __all__ = [
     "SubScenePlan",
     "TextCalloutSpec",
     "build_story_architect_plan",
+    "compute_target_scene_count",
     "create_story_architect_agent",
     "default_bgm_mood_prompt",
     "default_color_bible_for_story",
     "is_personal_or_local_subject",
+    "parse_requested_duration_minutes",
     "revise_production_plan",
     "revise_production_plan_tool",
     "save_production_plan_tool",

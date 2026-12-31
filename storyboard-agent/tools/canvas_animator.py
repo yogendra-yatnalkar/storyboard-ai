@@ -1,8 +1,9 @@
 """HTML5 Canvas 2D Sandbox Animator & SAM RGBA Layer Extractor for Storyboard AI v2.
 
 Eliminates dead static holds by turning completed whiteboard panels + SAM 3
-DSU-merged RGBA cutouts into crisp, deterministic 1280x720 @ 25fps H.264
-animated clips:
+DSU-merged RGBA cutouts into crisp, deterministic 1280x720 @ 24fps H.264
+animated clips powered by the offline ``window.SB`` Motion Graphics Primitives
+Toolkit (``tools/motion_primitives.js``):
 
 1. ``extract_sam_rgba_layers(...)``: Extracts transparent RGBA cutouts per
    SAM 3 DSU-merged semantic group + a clean ``#FFFFFF``-filled backdrop PNG
@@ -10,13 +11,16 @@ animated clips:
    ``LivelinessAgent`` (falls back cleanly to a single base layer when SAM
    segmentation is absent).
 2. ``render_canvas_animation(...)``: Sandboxed offline Playwright + system
-   Chrome/Edge/Chromium Canvas 2D renderer (ALL external network requests
-   strictly aborted via ``page.route``). Loads base panel + RGBA layers as
-   data URIs, calls ``window.renderFrame(ctx, t, duration, assets)``
-   deterministically at ``t = i / fps`` (``t = 0`` matches the completed panel
-   pixel-for-pixel for 0-jump-cut continuity), and pipes lossless PNG frames
-   directly into FFmpeg H.264 ``1280x720 @ 25fps yuv420p`` in ``work_dir``.
-   Safe inside both sync contexts AND running ``asyncio`` event loops.
+   Chrome/Edge/Chromium Canvas 2D/WebGL2 renderer (ALL external network requests
+   strictly aborted via ``page.route``). Automatically injects
+   ``motion_primitives.js`` so ``window.SB`` is always available, loads base
+   panel + RGBA layers as data URIs, calls
+   ``window.renderFrame(ctx, t, duration, assets, SB)`` deterministically at
+   ``t = i / fps`` (backward-compatible with 4-arg ``renderFrame``; ``t = 0``
+   matches the completed panel pixel-for-pixel for 0-jump-cut continuity), and
+   pipes lossless PNG frames directly into FFmpeg H.264 ``1280x720 @ 24fps
+   yuv420p`` in ``work_dir``. Safe inside both sync contexts AND running
+   ``asyncio`` event loops.
 3. ``render_layered_motion_fallback(...)``: Pure Python/NumPy/OpenCV gentle
    SAM-layer breathing/float + smooth Ken-Burns focus zoom fallback used ONLY
    when Playwright/Chrome is unavailable — never leaves a frozen frame.
@@ -50,6 +54,19 @@ logger = logging.getLogger(__name__)
 DEFAULT_CANVAS_FPS = 24
 DEFAULT_CANVAS_WIDTH = 1280
 DEFAULT_CANVAS_HEIGHT = 720
+MOTION_PRIMITIVES_JS_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "motion_primitives.js")
+)
+
+
+def load_motion_primitives_js() -> str:
+    """Reads the offline ``motion_primitives.js`` (``window.SB``) toolkit source."""
+    if not os.path.isfile(MOTION_PRIMITIVES_JS_PATH):
+        raise FileNotFoundError(
+            f"Motion primitives library not found: '{MOTION_PRIMITIVES_JS_PATH}'"
+        )
+    with open(MOTION_PRIMITIVES_JS_PATH, "r", encoding="utf-8") as handle:
+        return handle.read()
 
 
 class CanvasLayer(BaseModel):
@@ -454,7 +471,7 @@ def _build_canvas_host_html(width: int, height: int) -> str:
         "};"
         "window.__RENDER_AT__ = function(t, duration) {"
         "  if (typeof window.renderFrame !== 'function') {"
-        "    return { error: 'window.renderFrame(ctx, t, duration, assets) is not defined.' };"
+        "    return { error: 'window.renderFrame(ctx, t, duration, assets, SB) is not defined.' };"
         "  }"
         "  var canvas = document.getElementById('stage');"
         "  var ctx = canvas.getContext('2d');"
@@ -469,7 +486,7 @@ def _build_canvas_host_html(width: int, height: int) -> str:
         "    if (assets && assets.panel) {"
         "      ctx.drawImage(assets.panel, 0, 0, canvas.width, canvas.height);"
         "    }"
-        "    window.renderFrame(ctx, t, duration, assets);"
+        "    window.renderFrame(ctx, t, duration, assets, window.SB);"
         "  } catch (err) {"
         "    return { error: String(err && err.stack ? err.stack : err) };"
         "  } finally {"
@@ -606,6 +623,8 @@ def _render_canvas_via_playwright_sync(
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
 
                 page.set_content(_build_canvas_host_html(width, height), wait_until="load")
+                # Automatically inject deterministic window.SB Motion Primitives Toolkit
+                page.add_script_tag(content=load_motion_primitives_js())
                 page.evaluate("(m) => window.__INIT_ASSETS__(m)", manifest_payload)
 
                 # Inject user/LivelinessAgent JS renderFrame code with syntax error capture
@@ -631,7 +650,10 @@ def _render_canvas_via_playwright_sync(
 
                 has_fn = page.evaluate("() => typeof window.renderFrame === 'function'")
                 if not has_fn:
-                    err_msg = "Injected JS did not define global function renderFrame(ctx, t, duration, assets)."
+                    err_msg = (
+                        "Injected JS did not define global function "
+                        "renderFrame(ctx, t, duration, assets, SB)."
+                    )
                     return CanvasRenderResult(
                         status="js_error",
                         js_error=err_msg,
@@ -1136,8 +1158,10 @@ __all__ = [
     "DEFAULT_CANVAS_HEIGHT",
     "DEFAULT_CANVAS_WIDTH",
     "ExtractedLayersResult",
+    "MOTION_PRIMITIVES_JS_PATH",
     "detect_browser_executable",
     "extract_sam_rgba_layers",
+    "load_motion_primitives_js",
     "render_canvas_animation",
     "render_canvas_animation_async",
     "render_layered_motion_fallback",

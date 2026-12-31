@@ -266,6 +266,13 @@ class RunCostLedger:
             self._total_cost_usd = 0.0
             self._soft_warn_emitted = False
 
+    def load_events(self, events: List[CostEvent]) -> None:
+        """Hydrate prior persisted ``CostEvent`` records into this ledger."""
+        with self._lock:
+            self._events = list(events)
+            self._total_cost_usd = sum(ev.cost_usd for ev in self._events)
+            self._soft_warn_emitted = self._total_cost_usd >= self.budget_config.warn_at_usd
+
     @property
     def total_cost_usd(self) -> float:
         with self._lock:

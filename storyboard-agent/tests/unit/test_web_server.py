@@ -43,6 +43,7 @@ from web.runner_service import (
     PathTraversalError,
     TranslationJob,
     categorize_output_file,
+    load_sfx_library_manifest,
     resolve_safe_output_path,
     resolve_safe_video_path,
     service,
@@ -857,7 +858,7 @@ def test_multi_file_upload_and_config_overrides(isolated_env, monkeypatch):
 
 
 def test_api_config_exposes_rv2_fields_and_categorizer_handles_liveliness_and_2x2_grid(isolated_env):
-    """Verifies /api/config exposes RV2 defaults, overrides flow into RunContext, and categorizer handles RV2 assets."""
+    """Verifies /api/config exposes RV4 defaults, overrides flow into RunContext, and categorizer handles assets."""
     cfg_res = isolated_env.client.get("/api/config")
     assert cfg_res.status_code == 200
     cfg = cfg_res.json()
@@ -865,10 +866,26 @@ def test_api_config_exposes_rv2_fields_and_categorizer_handles_liveliness_and_2x
     assert cfg["panels_per_scene"] == 4
     assert cfg["enable_video_gen"] is True
     assert cfg["video_gen_provider"] == "gemini_omni"
+    assert cfg["video_scope"] == "agent_selective"
+    assert cfg["max_omni_ratio"] == pytest.approx(0.12)
+    assert cfg["max_hero_clips_per_video"] == 2
+    assert cfg["max_action_clips_per_video"] == 2
+    assert cfg["guarantee_opening_hook_omni"] is True
+    assert cfg["hero_resolution"] == "720p"
+    assert cfg["action_resolution"] == "360p"
+    assert cfg["video_resolution"] == "360p"
     assert cfg["enable_liveliness"] is True
     assert cfg["liveliness_backend"] == "canvas_2d"
     assert cfg["liveliness_model"] == "gemini-4-neon"
-    assert cfg["video_resolution"] == "360p"
+    assert cfg["enable_dual_voice"] is True
+    assert cfg["tts_voice"] == "Sulafat"
+    assert cfg["tts_secondary_voice"] == "Puck"
+    assert cfg["tts_speaking_rate"] == pytest.approx(0.88)
+    assert cfg["enable_procedural_music"] is True
+    assert cfg["enable_sfx_library"] is True
+    assert cfg["enable_ambient_bed"] is True
+    assert cfg["enable_intro_outro"] is True
+    assert cfg["enable_bgm"] is False
 
     grid_2x2 = categorize_output_file("grid_2x2_part1.png", "/tmp/grid_2x2_part1.png", 1024, "run_slug")
     assert grid_2x2["category"] == "grid"
@@ -879,20 +896,48 @@ def test_api_config_exposes_rv2_fields_and_categorizer_handles_liveliness_and_2x
     assert live_clip["media_type"] == "video"
     assert live_clip["label"] == "Canvas 2D Liveliness Clip"
 
-    # Verify RV2 overrides (grid_layout='3x3', enable_liveliness=False, enable_video_gen=False) flow into RunContext
+    # Verify RV4 overrides propagate into RunContext cleanly
     run = service.create_run(
-        topic="Nine Panel Check",
+        topic="Nine Panel Selective Check",
         config_overrides={
             "grid_layout": "3x3",
+            "video_scope": "all_panels",
+            "hero_resolution": "360p",
+            "action_resolution": "720p",
             "enable_liveliness": False,
-            "enable_video_gen": False,
+            "enable_dual_voice": False,
+            "enable_procedural_music": False,
+            "guarantee_opening_hook_omni": False,
+            "enable_sfx_library": False,
+            "enable_ambient_bed": False,
+            "enable_intro_outro": False,
+            "enable_bgm": True,
+            "max_run_usd": 4.5,
         },
     )
     assert run.run_context is not None
     assert run.run_context.config.image_gen.grid_layout == "3x3"
     assert run.run_context.config.image_gen.panels_per_scene == 9
+    assert run.run_context.config.video_gen.scope == "all_panels"
+    assert run.run_context.config.video_gen.hero_resolution == "360p"
+    assert run.run_context.config.video_gen.action_resolution == "720p"
+    assert run.run_context.config.video_gen.guarantee_opening_hook_omni is False
     assert run.run_context.config.liveliness.enabled is False
-    assert run.run_context.config.video_gen.enabled is False
+    assert run.run_context.config.tts.dual_voice_enabled is False
+    assert run.run_context.config.bgm.procedural_music_enabled is False
+    assert run.run_context.config.audio.enable_sfx_library is False
+    assert run.run_context.config.audio.enable_ambient_bed is False
+    assert run.run_context.config.intro_outro.enabled is False
+    assert run.run_context.config.bgm.enabled is True
+    assert run.run_context.config.budget.max_run_usd == pytest.approx(4.5)
+
+    # Verify Code Animation Only (video_scope='none') disables video_gen
+    code_only = service.create_run(
+        topic="Code Animation Only Check",
+        config_overrides={"video_scope": "none"},
+    )
+    assert code_only.run_context.config.video_gen.enabled is False
+    assert code_only.run_context.config.video_gen.scope == "none"
 
     # Verify 3x3 (9-panel) intermediate output inspection collects all 9 subscenes
     fake_state: Dict[str, Any] = {}
@@ -902,6 +947,101 @@ def test_api_config_exposes_rv2_fields_and_categorizer_handles_liveliness_and_2x
         fake_state[f"part_1_sub_{idx}"] = str(sub_p)
     part_summary = run.check_part_intermediate_outputs(1, fake_state)
     assert part_summary["subscenes_count"] == 9
+
+
+def test_rv4_override_validation_errors(isolated_env):
+    """Invalid video_scope, hero_resolution, action_resolution, or max_run_usd return HTTP 400."""
+    bad_payloads = [
+        {"video_scope": "bogus_scope"},
+        {"hero_resolution": "4k"},
+        {"action_resolution": "1080p"},
+        {"max_run_usd": -1.0},
+        {"max_run_usd": 0.0},
+    ]
+    for override in bad_payloads:
+        res = isolated_env.client.post(
+            "/api/runs",
+            json={"topic": "Validation Check", "config_overrides": override},
+        )
+        assert res.status_code == 400, f"Expected 400 for {override}, got {res.status_code}"
+
+
+def test_scan_folder_endpoint_preview_and_security(isolated_env, tmp_path):
+    """POST /api/assets/scan-folder discovers media/docs safely and blocks traversal/system roots."""
+    local_dir = tmp_path / "story_assets"
+    local_dir.mkdir()
+    (local_dir / "hero.png").write_bytes(b"\x89PNG\r\n")
+    (local_dir / "brief.pdf").write_bytes(b"%PDF-1.4")
+    (local_dir / "notes.md").write_text("# Story Notes", encoding="utf-8")
+    (local_dir / "voice.wav").write_bytes(b"RIFF0000WAVE")
+    (local_dir / "clip.mp4").write_bytes(b"ftypmp42")
+
+    res = isolated_env.client.post(
+        "/api/assets/scan-folder",
+        json={"folder_path": str(local_dir)},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["status"] == "SUCCESS"
+    assert body["counts"]["images"] == 1
+    assert body["counts"]["documents"] == 2
+    assert body["counts"]["pdfs"] == 1
+    assert body["counts"]["audio"] == 1
+    assert body["counts"]["video"] == 1
+    assert body["counts"]["total"] == 5
+
+    # Traversal and forbidden OS roots blocked with HTTP 403
+    for bad_path in ("../secret", "C:\\Windows\\System32", "/etc", "C:\\", "/"):
+        bad_res = isolated_env.client.post("/api/assets/scan-folder", json={"folder_path": bad_path})
+        assert bad_res.status_code == 403, f"Expected 403 for {bad_path}, got {bad_res.status_code}"
+
+    # Non-existent safe directory -> 404
+    missing_res = isolated_env.client.post(
+        "/api/assets/scan-folder",
+        json={"folder_path": str(tmp_path / "does_not_exist")},
+    )
+    assert missing_res.status_code == 404
+
+    # Regular file instead of directory -> 400
+    file_res = isolated_env.client.post(
+        "/api/assets/scan-folder",
+        json={"folder_path": str(local_dir / "hero.png")},
+    )
+    assert file_res.status_code == 400
+
+
+def test_sfx_library_endpoint_returns_manifest(isolated_env, tmp_path, monkeypatch):
+    """GET /api/sfx-library returns procedural sound library metadata cleanly."""
+    sfx_dir = tmp_path / "sfx_library"
+    sfx_dir.mkdir()
+    (sfx_dir / "library.json").write_text(
+        json.dumps({
+            "version": "1.0",
+            "assets": [
+                {"name": "marker_scribble", "filename": "marker_scribble.wav", "duration_sec": 3.0},
+                {"name": "whiteboard_wipe_whoosh", "filename": "whiteboard_wipe_whoosh.wav", "duration_sec": 0.4},
+                {"name": "ambient_focus_pad", "filename": "ambient_focus_pad.wav", "duration_sec": 30.0},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    loaded = load_sfx_library_manifest(str(sfx_dir))
+    assert loaded["available"] is True
+    assert loaded["count"] == 3
+    assert loaded["assets"][0]["name"] == "marker_scribble"
+
+    monkeypatch.setattr(web_server, "load_sfx_library_manifest", lambda: loaded)
+    res = isolated_env.client.get("/api/sfx-library")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["available"] is True
+    assert data["count"] == 3
+
+    # Missing directory gracefully returns available=False
+    missing_loaded = load_sfx_library_manifest(str(tmp_path / "no_sfx_here"))
+    assert missing_loaded["available"] is False
+    assert missing_loaded["count"] == 0
 
 
 def test_explicit_uploaded_files_subset_does_not_resurrect_removed_files(isolated_env, monkeypatch):
@@ -970,6 +1110,15 @@ def test_frontend_v2_ui_controls_present(isolated_env):
         'id="translate-run-select"',
         'id="translate-language-input"',
         'id="btn-start-translate"',
+        'id="asset-tab-upload"',
+        'id="asset-tab-folder"',
+        'id="upload-dropzone"',
+        'id="btn-scan-folder"',
+        'id="folder-scan-preview"',
+        'id="sfx-library-badge"',
+        'id="override-video-scope"',
+        'value="agent_selective" selected',
+        'id="override-hero-res"',
         'id="override-grid-layout"',
         'value="2x2" selected',
         'value="3x2"',
@@ -977,6 +1126,11 @@ def test_frontend_v2_ui_controls_present(isolated_env):
         'id="override-video-gen" checked',
         'id="override-video-res"',
         'id="override-liveliness" checked',
+        'id="override-dual-voice" checked',
+        'id="override-procedural-music" checked',
+        'id="override-sfx-ambient" checked',
+        'id="override-intro-outro" checked',
+        'id="override-max-budget"',
         'id="override-batch-api"',
         'id="override-sam"',
         'id="override-bgm"',

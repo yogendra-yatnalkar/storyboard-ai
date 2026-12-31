@@ -35,6 +35,7 @@ from google.genai import types
 from agents.director_agent import create_director_agent
 from cost_tracker import tracker
 from tools import utils
+from web import agy_bridge
 import config
 # pylint: enable=wrong-import-position
 
@@ -49,11 +50,32 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 DOCUMENT_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
 ALLOWED_UPLOAD_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | IMAGE_EXTENSIONS | DOCUMENT_EXTENSIONS
 VALID_GRID_LAYOUTS = ("2x2", "3x2", "3x3")
+VALID_HARNESSES = ("adk", "agy")
+VALID_VIDEO_SCOPES = (
+    "agent_selective",
+    "all_panels",
+    "climax",
+    "last_panel",
+    "random_50",
+    "none",
+)
+VALID_VIDEO_RESOLUTIONS = ("360p", "720p")
 GRID_LAYOUT_DIMS = {
     "2x2": (2, 2, 4),
     "3x2": (2, 3, 6),
     "3x3": (3, 3, 9),
 }
+FORBIDDEN_SCAN_PREFIXES = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/root",
+    "c:\\windows",
+    "c:/windows",
+    "c:\\program files",
+    "c:/program files",
+)
 
 
 class PathTraversalError(ValueError):
@@ -155,16 +177,114 @@ def resolve_safe_video_path(video_path: str, base_dir: str = OUTPUT_BASE_DIR) ->
 
 
 def resolve_safe_input_folder(folder_path: str) -> str:
-    """Validates a local asset directory path (rejects null bytes and '..' traversal segments)."""
+    """Validates a local asset directory path (rejects null bytes, '..' traversal, and OS system roots)."""
     if not folder_path or not isinstance(folder_path, str):
         raise PathTraversalError("Input folder path cannot be empty.")
     raw = folder_path.strip()
-    if "\x00" in raw:
+    if not raw or "\x00" in raw:
         raise PathTraversalError("Invalid input folder path.")
     segments = [seg for seg in raw.replace("\\", "/").split("/") if seg]
     if any(seg == ".." for seg in segments):
         raise PathTraversalError(f"Path traversal not allowed in input_folder: '{folder_path}'")
-    return str(Path(raw).resolve())
+
+    raw_norm = raw.replace("\\", "/").rstrip("/").lower()
+    resolved = Path(raw).resolve()
+    if resolved == resolved.parent or raw_norm == "":
+        raise PathTraversalError(f"Scanning filesystem root is forbidden: '{folder_path}'")
+
+    norm_lower = str(resolved).replace("\\", "/").rstrip("/").lower()
+    for forbidden in FORBIDDEN_SCAN_PREFIXES:
+        forb_norm = forbidden.replace("\\", "/").rstrip("/").lower()
+        for candidate in (raw_norm, norm_lower):
+            if candidate == forb_norm or candidate.startswith(forb_norm + "/"):
+                raise PathTraversalError(f"Scanning system directory is forbidden: '{folder_path}'")
+
+    return str(resolved)
+
+
+def load_sfx_library_manifest(library_dir: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Loads procedural sound design library metadata from `assets/sfx_library/library.json`.
+    Checks configured directory, project root `assets/sfx_library`, and `storyboard-agent/assets/sfx_library`.
+    """
+    candidates: List[Path] = []
+    if library_dir:
+        lib_p = Path(library_dir)
+        candidates.append(lib_p if lib_p.is_absolute() else (Path(PROJECT_ROOT) / lib_p))
+        candidates.append(Path(AGENT_ROOT) / lib_p)
+    else:
+        try:
+            cfg = _load_core_config()
+            audio_cfg = getattr(cfg, "audio", None)
+            cfg_dir = getattr(audio_cfg, "sfx_library_dir", None) if audio_cfg is not None else None
+            if cfg_dir:
+                cfg_p = Path(str(cfg_dir))
+                candidates.append(cfg_p if cfg_p.is_absolute() else (Path(PROJECT_ROOT) / cfg_p))
+                candidates.append(Path(AGENT_ROOT) / cfg_p)
+        except (AttributeError, TypeError, ValueError):
+            pass
+        candidates.append(Path(PROJECT_ROOT) / "assets" / "sfx_library")
+        candidates.append(Path(AGENT_ROOT) / "assets" / "sfx_library")
+
+    seen: set = set()
+    chosen_json: Optional[Path] = None
+    for cand_dir in candidates:
+        resolved = cand_dir.resolve()
+        if str(resolved) in seen:
+            continue
+        seen.add(str(resolved))
+        manifest_file = resolved / "library.json"
+        if manifest_file.is_file():
+            chosen_json = manifest_file
+            break
+
+    if chosen_json is None:
+        return {
+            "available": False,
+            "library_dir": str((Path(PROJECT_ROOT) / "assets" / "sfx_library").resolve()),
+            "library_json_path": None,
+            "count": 0,
+            "assets": [],
+        }
+
+    raw = _safe_read_json(str(chosen_json))
+    normalized_assets: List[Dict[str, Any]] = []
+
+    if isinstance(raw, dict):
+        items_src = raw.get("assets") or raw.get("sounds") or raw.get("entries")
+        if isinstance(items_src, list):
+            for entry in items_src:
+                if isinstance(entry, dict):
+                    normalized_assets.append(dict(entry))
+        elif isinstance(items_src, dict):
+            for key, val in items_src.items():
+                if isinstance(val, dict):
+                    item = dict(val)
+                    item.setdefault("name", key)
+                    normalized_assets.append(item)
+                else:
+                    normalized_assets.append({"name": key, "filename": str(val)})
+        else:
+            for key, val in raw.items():
+                if isinstance(val, dict) and any(
+                    field in val for field in ("path", "filename", "file", "duration_sec", "duration")
+                ):
+                    item = dict(val)
+                    item.setdefault("name", key)
+                    normalized_assets.append(item)
+    elif isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                normalized_assets.append(dict(entry))
+
+    return {
+        "available": True,
+        "library_dir": str(chosen_json.parent),
+        "library_json_path": str(chosen_json),
+        "count": len(normalized_assets),
+        "assets": normalized_assets,
+        "raw": raw,
+    }
 
 
 def create_unique_run_dir(topic: str, run_id: str, base_dir: str = OUTPUT_BASE_DIR) -> str:
@@ -636,11 +756,32 @@ def _extract_clarifying_questions(state: Dict[str, Any]) -> List[Dict[str, Any]]
 # Soft Optional Core / ADK Adapters (Wave-1 & Wave-2 Compatible)
 # ---------------------------------------------------------------------------
 
+def _model_has_field(model_cls: Any, field_name: str) -> bool:
+    """Safely checks whether a Pydantic model class declares `field_name`."""
+    if model_cls is None:
+        return True
+    fields = getattr(model_cls, "model_fields", None)
+    return isinstance(fields, dict) and field_name in fields
+
+
 def _map_ui_overrides_to_core(overrides: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Maps flat Web UI config overrides into core.config's nested Pydantic override structure."""
     if not overrides:
         return {}
     nested: Dict[str, Any] = {}
+
+    try:
+        from core import config as core_config  # type: ignore
+    except ImportError:
+        core_config = None
+
+    img_cls = getattr(core_config, "ImageGenConfig", None)
+    vid_cls = getattr(core_config, "VideoGenConfig", None)
+    root_cls = getattr(core_config, "StoryboardConfig", None)
+    audio_cls = getattr(core_config, "AudioConfig", None)
+    bgm_cls = getattr(core_config, "BgmConfig", None)
+    tts_cls = getattr(core_config, "TtsConfig", None)
+    budget_cls = getattr(core_config, "BudgetConfig", None)
 
     if "grid_layout" in overrides and overrides["grid_layout"] in GRID_LAYOUT_DIMS:
         layout = overrides["grid_layout"]
@@ -650,42 +791,77 @@ def _map_ui_overrides_to_core(overrides: Optional[Dict[str, Any]]) -> Dict[str, 
             "grid_cols": cols,
             "panels_per_scene": panels,
         }
-        try:
-            from core import config as core_config  # type: ignore
-
-            img_cls = getattr(core_config, "ImageGenConfig", None)
-            img_fields = getattr(img_cls, "model_fields", None) if img_cls is not None else None
-            if img_cls is None or (isinstance(img_fields, dict) and "grid_layout" in img_fields):
-                img_override["grid_layout"] = layout
-        except ImportError:
+        if _model_has_field(img_cls, "grid_layout"):
             img_override["grid_layout"] = layout
         nested["image_gen"] = img_override
 
-    if "enable_video_gen" in overrides or "video_resolution" in overrides:
-        vid: Dict[str, Any] = {}
-        if "enable_video_gen" in overrides:
-            vid["enabled"] = bool(overrides["enable_video_gen"])
-        if "video_resolution" in overrides:
-            vid["resolution"] = overrides["video_resolution"]
+    vid: Dict[str, Any] = {}
+    if "enable_video_gen" in overrides:
+        vid["enabled"] = bool(overrides["enable_video_gen"])
+    if "video_scope" in overrides and overrides["video_scope"] in VALID_VIDEO_SCOPES:
+        scope_val = overrides["video_scope"]
+        if scope_val == "none":
+            vid["enabled"] = False
+            vid["scope"] = "none"
+        else:
+            vid["scope"] = scope_val
+            if "enable_video_gen" not in overrides:
+                vid["enabled"] = True
+    if "video_resolution" in overrides:
+        vid["resolution"] = overrides["video_resolution"]
+    if "action_resolution" in overrides:
+        vid["resolution"] = overrides["action_resolution"]
+        if _model_has_field(vid_cls, "action_resolution"):
+            vid["action_resolution"] = overrides["action_resolution"]
+    if "hero_resolution" in overrides and _model_has_field(vid_cls, "hero_resolution"):
+        vid["hero_resolution"] = overrides["hero_resolution"]
+    if (
+        "guarantee_opening_hook_omni" in overrides
+        and _model_has_field(vid_cls, "guarantee_opening_hook_omni")
+    ):
+        vid["guarantee_opening_hook_omni"] = bool(overrides["guarantee_opening_hook_omni"])
+    if vid:
         nested["video_gen"] = vid
 
-    if "enable_liveliness" in overrides:
-        try:
-            from core import config as core_config  # type: ignore
+    if "enable_liveliness" in overrides and _model_has_field(root_cls, "liveliness"):
+        nested["liveliness"] = {"enabled": bool(overrides["enable_liveliness"])}
 
-            root_cls = getattr(core_config, "StoryboardConfig", None)
-            root_fields = getattr(root_cls, "model_fields", None) if root_cls is not None else None
-            if root_cls is None or (isinstance(root_fields, dict) and "liveliness" in root_fields):
-                nested["liveliness"] = {"enabled": bool(overrides["enable_liveliness"])}
-        except ImportError:
-            nested["liveliness"] = {"enabled": bool(overrides["enable_liveliness"])}
+    if "enable_dual_voice" in overrides and _model_has_field(tts_cls, "dual_voice_enabled"):
+        nested["tts"] = {"dual_voice_enabled": bool(overrides["enable_dual_voice"])}
+
+    audio_override: Dict[str, Any] = {}
+    if "enable_sfx_library" in overrides and _model_has_field(audio_cls, "enable_sfx_library"):
+        audio_override["enable_sfx_library"] = bool(overrides["enable_sfx_library"])
+    if "enable_ambient_bed" in overrides and _model_has_field(audio_cls, "enable_ambient_bed"):
+        audio_override["enable_ambient_bed"] = bool(overrides["enable_ambient_bed"])
+    if audio_override and _model_has_field(root_cls, "audio"):
+        nested["audio"] = audio_override
+
+    if "enable_intro_outro" in overrides and _model_has_field(root_cls, "intro_outro"):
+        nested["intro_outro"] = {"enabled": bool(overrides["enable_intro_outro"])}
+
+    if "max_run_usd" in overrides and overrides["max_run_usd"] is not None:
+        budget_override: Dict[str, Any] = {"max_run_usd": float(overrides["max_run_usd"])}
+        if "enforce_budget_cap" in overrides and _model_has_field(budget_cls, "enforce_hard_cap"):
+            budget_override["enforce_hard_cap"] = bool(overrides["enforce_budget_cap"])
+        if _model_has_field(root_cls, "budget"):
+            nested["budget"] = budget_override
 
     if "batch_api_mode" in overrides:
         nested["execution"] = {"batch_api_mode": bool(overrides["batch_api_mode"])}
     if "enable_sam" in overrides:
         nested["sam"] = {"enabled": bool(overrides["enable_sam"])}
+
+    bgm_override: Dict[str, Any] = {}
     if "enable_bgm" in overrides:
-        nested["bgm"] = {"enabled": bool(overrides["enable_bgm"])}
+        bgm_override["enabled"] = bool(overrides["enable_bgm"])
+    if (
+        "enable_procedural_music" in overrides
+        and _model_has_field(bgm_cls, "procedural_music_enabled")
+    ):
+        bgm_override["procedural_music_enabled"] = bool(overrides["enable_procedural_music"])
+    if bgm_override:
+        nested["bgm"] = bgm_override
     return nested
 
 
@@ -936,6 +1112,7 @@ class StoryboardRun:
         topic: str,
         verbatim_mode: bool = False,
         requested_parts: Optional[int] = None,
+        harness: str = "adk",
         input_folder: Optional[str] = None,
         uploaded_files: Optional[List[str]] = None,
         config_overrides: Optional[Dict[str, Any]] = None,
@@ -945,6 +1122,11 @@ class StoryboardRun:
         self.topic = topic
         self.verbatim_mode = verbatim_mode
         self.requested_parts = requested_parts
+        self.harness = (harness or "adk").strip().lower()
+        self.agy_conversation_id: Optional[str] = None
+        self.agy_conversation_state: Optional[str] = None
+        self.agy_conversation_summary: str = ""
+        self.agy_conversation_link: Optional[str] = None
         self.input_folder = input_folder
         self.uploaded_files: List[str] = list(uploaded_files or [])
         self.config_overrides: Dict[str, Any] = dict(config_overrides or {})
@@ -1261,6 +1443,11 @@ class StoryboardRun:
             "verbatim_mode": self.verbatim_mode,
             "requested_parts": self.requested_parts,
             "effective_total_parts": self.effective_total_parts,
+            "harness": self.harness,
+            "agy_conversation_id": self.agy_conversation_id,
+            "agy_conversation_state": self.agy_conversation_state,
+            "agy_conversation_summary": self.agy_conversation_summary,
+            "agy_conversation_link": self.agy_conversation_link,
             "input_folder": self.input_folder,
             "uploaded_files": self.uploaded_files,
             "config_overrides": self.config_overrides,
@@ -1297,9 +1484,15 @@ class RunnerService:
         self.translations: Dict[str, TranslationJob] = {}
         self.director_agent_factory: Optional[Callable[..., Any]] = None
         self.translation_executor: Optional[Callable[[TranslationJob], Any]] = None
+        self.agy_poll_interval_sec: float = 2.5
+        self.agy_max_poll_iterations: int = 360
         os.makedirs(self.output_base_dir, exist_ok=True)
 
-    # ---- Config ----
+    # ---- Config & Harness Detection ----
+
+    def get_agy_harness_status(self) -> Dict[str, Any]:
+        """Auto-detects whether the local Antigravity ConversationService harness is available."""
+        return agy_bridge.detect_agy_harness()
 
     def get_pipeline_config(self) -> Dict[str, Any]:
         """Returns active pipeline config (reads v2 core.config when available, else config.py)."""
@@ -1325,16 +1518,37 @@ class RunnerService:
             "enable_video_gen": getattr(config, "ENABLE_VIDEO_GEN", True),
             "video_gen_provider": getattr(config, "VIDEO_GEN_PROVIDER", "gemini_omni"),
             "video_resolution": getattr(config, "VIDEO_RESOLUTION", "360p"),
-            "veo_scope": getattr(config, "VEO_SCOPE", "random_50"),
+            "hero_resolution": getattr(config, "HERO_RESOLUTION", "720p"),
+            "action_resolution": getattr(config, "ACTION_RESOLUTION", "360p"),
+            "video_scope": getattr(config, "VEO_SCOPE", "agent_selective"),
+            "veo_scope": getattr(config, "VEO_SCOPE", "agent_selective"),
+            "max_omni_ratio": getattr(config, "MAX_OMNI_RATIO", 0.12),
+            "max_hero_clips_per_video": getattr(config, "MAX_HERO_CLIPS_PER_VIDEO", 2),
+            "max_action_clips_per_video": getattr(config, "MAX_ACTION_CLIPS_PER_VIDEO", 2),
+            "guarantee_opening_hook_omni": getattr(config, "GUARANTEE_OPENING_HOOK_OMNI", True),
             "enable_liveliness": getattr(config, "ENABLE_LIVELINESS", True),
             "liveliness_backend": getattr(config, "LIVELINESS_BACKEND", "canvas_2d"),
             "liveliness_model": getattr(config, "LIVELINESS_MODEL", "gemini-4-neon"),
+            "use_motion_primitives_library": True,
             "max_static_hold_sec": getattr(config, "MAX_STATIC_HOLD_SEC", 1.5),
+            "enable_dual_voice": getattr(config, "DUAL_VOICE_ENABLED", True),
+            "tts_voice": getattr(config, "TTS_VOICE", "Sulafat"),
+            "tts_secondary_voice": getattr(config, "SECONDARY_TTS_VOICE", "Puck"),
+            "tts_speaking_rate": getattr(config, "TTS_SPEAKING_RATE", 0.88),
+            "enable_procedural_music": getattr(config, "PROCEDURAL_MUSIC_ENABLED", True),
+            "enable_sfx_library": True,
+            "enable_ambient_bed": True,
+            "enable_intro_outro": True,
             "enable_sam": getattr(config, "ENABLE_SAM", True),
             "enable_bgm": getattr(config, "ENABLE_BGM", False),
             "batch_api_mode": getattr(config, "BATCH_API_MODE", False),
+            "max_run_usd": getattr(config, "MAX_RUN_USD", 8.0),
             "default_language": getattr(config, "DEFAULT_LANGUAGE", "english"),
             "max_parts": getattr(config, "MAX_PARTS", 3),
+            "defer_svg_to_master": getattr(config, "DEFER_SVG_TO_MASTER", True),
+            "translated_word_pop": getattr(config, "TRANSLATED_WORD_POP", True),
+            "bgm_library_mode": getattr(config, "BGM_LIBRARY_MODE", "reuse_or_generate"),
+            "agy_harness": self.get_agy_harness_status(),
         }
 
         try:
@@ -1345,9 +1559,13 @@ class RunnerService:
                 image_cfg = dumped.get("image_gen", {}) or {}
                 video_cfg = dumped.get("video_gen", {}) or {}
                 liveliness_cfg = dumped.get("liveliness", {}) or {}
+                audio_cfg = dumped.get("audio", {}) or {}
+                tts_cfg = dumped.get("tts", {}) or {}
+                intro_cfg = dumped.get("intro_outro", {}) or {}
                 bgm_cfg = dumped.get("bgm", {}) or {}
                 sam_cfg = dumped.get("sam", {}) or {}
                 exec_cfg = dumped.get("execution", {}) or {}
+                budget_cfg = dumped.get("budget", {}) or {}
                 base.update({
                     "director_model": models.get("director", base["director_model"]),
                     "subagent_model": models.get("subagent", base["subagent_model"]),
@@ -1362,15 +1580,59 @@ class RunnerService:
                     "enable_veo": bool(video_cfg.get("enabled", base["enable_veo"])),
                     "video_gen_provider": video_cfg.get("provider", base["video_gen_provider"]),
                     "video_resolution": video_cfg.get("resolution", base["video_resolution"]),
+                    "hero_resolution": video_cfg.get("hero_resolution", base["hero_resolution"]),
+                    "action_resolution": video_cfg.get(
+                        "action_resolution",
+                        video_cfg.get("resolution", base["action_resolution"]),
+                    ),
+                    "video_scope": video_cfg.get("scope", base["video_scope"]),
+                    "veo_scope": video_cfg.get("scope", base["veo_scope"]),
+                    "max_omni_ratio": float(video_cfg.get("max_omni_ratio", base["max_omni_ratio"])),
+                    "max_hero_clips_per_video": int(
+                        video_cfg.get("max_hero_clips_per_video", base["max_hero_clips_per_video"])
+                    ),
+                    "max_action_clips_per_video": int(
+                        video_cfg.get("max_action_clips_per_video", base["max_action_clips_per_video"])
+                    ),
+                    "guarantee_opening_hook_omni": bool(
+                        video_cfg.get("guarantee_opening_hook_omni", base["guarantee_opening_hook_omni"])
+                    ),
                     "enable_liveliness": bool(liveliness_cfg.get("enabled", base["enable_liveliness"])),
                     "liveliness_backend": liveliness_cfg.get("backend", base["liveliness_backend"]),
                     "liveliness_model": liveliness_cfg.get("model", base["liveliness_model"]),
+                    "use_motion_primitives_library": bool(
+                        liveliness_cfg.get("use_motion_primitives_library", True)
+                    ),
                     "max_static_hold_sec": float(
                         liveliness_cfg.get("max_static_hold_sec", base["max_static_hold_sec"])
                     ),
+                    "enable_dual_voice": bool(tts_cfg.get("dual_voice_enabled", base["enable_dual_voice"])),
+                    "tts_voice": tts_cfg.get("voice", base["tts_voice"]),
+                    "tts_secondary_voice": tts_cfg.get("secondary_voice", base["tts_secondary_voice"]),
+                    "tts_speaking_rate": float(tts_cfg.get("speaking_rate", base["tts_speaking_rate"])),
+                    "enable_procedural_music": bool(
+                        bgm_cfg.get("procedural_music_enabled", base["enable_procedural_music"])
+                    ),
+                    "enable_sfx_library": bool(audio_cfg.get("enable_sfx_library", base["enable_sfx_library"])),
+                    "enable_ambient_bed": bool(audio_cfg.get("enable_ambient_bed", base["enable_ambient_bed"])),
+                    "enable_intro_outro": bool(intro_cfg.get("enabled", base["enable_intro_outro"])),
                     "enable_bgm": bool(bgm_cfg.get("enabled", base["enable_bgm"])),
+                    "bgm_library_mode": bgm_cfg.get("library_mode", base["bgm_library_mode"]),
+                    "defer_svg_to_master": bool(
+                        image_cfg.get("defer_svg_to_master", base["defer_svg_to_master"])
+                    ),
+                    "translated_word_pop": bool(
+                        (dumped.get("subtitles", {}) or {}).get(
+                            "translated_word_pop", base["translated_word_pop"]
+                        )
+                    ),
                     "enable_sam": bool(sam_cfg.get("enabled", base["enable_sam"])),
                     "batch_api_mode": bool(exec_cfg.get("batch_api_mode", base["batch_api_mode"])),
+                    "max_run_usd": (
+                        float(budget_cfg["max_run_usd"])
+                        if budget_cfg.get("max_run_usd") is not None
+                        else base["max_run_usd"]
+                    ),
                 })
         except (AttributeError, TypeError, ValueError):
             pass
@@ -1384,6 +1646,7 @@ class RunnerService:
         topic: str,
         verbatim_mode: bool = False,
         requested_parts: Optional[int] = None,
+        harness: str = "adk",
         input_folder: Optional[str] = None,
         uploaded_files: Optional[List[str]] = None,
         config_overrides: Optional[Dict[str, Any]] = None,
@@ -1395,6 +1658,7 @@ class RunnerService:
             topic=topic,
             verbatim_mode=verbatim_mode,
             requested_parts=requested_parts,
+            harness=harness,
             input_folder=input_folder,
             uploaded_files=uploaded_files,
             config_overrides=config_overrides,
@@ -1651,6 +1915,164 @@ class RunnerService:
             pass
 
         return Runner(**runner_kwargs)
+
+    # ---- Antigravity (AGY) Native Harness Launcher & Live Poller ----
+
+    async def start_agy_run(self, run: StoryboardRun):
+        """
+        Launches a native Antigravity conversation via `web.agy_bridge` (`CreateConversation`),
+        tracks its `conversation_id`, streams live `GetConversation` status & output folder
+        updates over SSE, and guarantees `watcher.stop()` in `try/finally`.
+        """
+        run.status = "PLANNING"
+        run.broadcast("status_change", {"status": "PLANNING", "harness": "agy"})
+        run.log(
+            f"Launching Antigravity (AGY $0 LLM) session for: '{run.topic}'",
+            author="AGYBridge",
+            level="info",
+        )
+        run.log(f"Per-run output folder created: {run.output_dir}", author="AGYBridge")
+
+        await run.watcher.start()
+
+        try:
+            launched = await asyncio.to_thread(
+                agy_bridge.launch_agy_conversation,
+                topic=run.topic,
+                output_dir=run.output_dir,
+                verbatim_mode=run.verbatim_mode,
+                requested_parts=run.requested_parts,
+                input_folder=run.input_folder,
+                uploaded_files=run.uploaded_files,
+                config_overrides=run.config_overrides,
+            )
+
+            run.agy_conversation_id = launched["conversation_id"]
+            run.agy_conversation_state = launched.get("run_state") or "RUN_STATE_RUNNING"
+            run.agy_conversation_summary = launched.get("summary") or launched.get("title") or ""
+            run.agy_conversation_link = launched.get("conversation_link")
+
+            run.log(
+                f"Antigravity conversation started: {run.agy_conversation_id} "
+                f"(state: {run.agy_conversation_state})",
+                author="AGYBridge",
+                level="success",
+            )
+            run.broadcast("agy_conversation_started", {
+                "run_id": run.run_id,
+                "harness": "agy",
+                "conversation_id": run.agy_conversation_id,
+                "run_state": run.agy_conversation_state,
+                "summary": run.agy_conversation_summary,
+                "conversation_link": run.agy_conversation_link,
+            })
+
+            run.status = "PRODUCING_VIDEO"
+            run.broadcast("status_change", {
+                "status": "PRODUCING_VIDEO",
+                "harness": "agy",
+                "conversation_id": run.agy_conversation_id,
+            })
+
+            last_state = run.agy_conversation_state
+            last_summary = run.agy_conversation_summary
+            poll_count = 0
+
+            while run.status not in ("CANCELLED", "COMPLETED", "FAILED") and poll_count < self.agy_max_poll_iterations:
+                poll_count += 1
+                if self.agy_poll_interval_sec > 0:
+                    await asyncio.sleep(self.agy_poll_interval_sec)
+                if run.status == "CANCELLED":
+                    break
+
+                state_info = await asyncio.to_thread(
+                    agy_bridge.get_agy_conversation_state,
+                    run.agy_conversation_id,
+                )
+                cur_state = state_info.get("run_state") or ""
+                cur_summary = state_info.get("summary") or ""
+                run.agy_conversation_state = cur_state
+                if cur_summary:
+                    run.agy_conversation_summary = cur_summary
+
+                if cur_state != last_state or cur_summary != last_summary:
+                    last_state = cur_state
+                    last_summary = cur_summary
+                    run.log(
+                        f"AGY Conversation {run.agy_conversation_id}: {cur_state}"
+                        + (f" — {cur_summary}" if cur_summary else ""),
+                        author="AGYBridge",
+                    )
+                    run.broadcast("agy_state_update", {
+                        "run_id": run.run_id,
+                        "conversation_id": run.agy_conversation_id,
+                        "run_state": cur_state,
+                        "summary": cur_summary,
+                        "conversation_link": run.agy_conversation_link,
+                    })
+
+                if cur_state == "RUN_STATE_IDLE":
+                    break
+                if cur_state == "RUN_STATE_CANCELLING":
+                    run.status = "CANCELLED"
+                    run.broadcast("status_change", {"status": "CANCELLED"})
+                    break
+
+            if run.status != "CANCELLED":
+                try:
+                    run.watcher.scan_folder()
+                except OSError:
+                    pass
+                manifest_data = _safe_read_json(os.path.join(run.output_dir, "manifest.json"))
+                manifest_status = (
+                    str(manifest_data.get("status", "")).lower()
+                    if isinstance(manifest_data, dict)
+                    else ""
+                )
+                if manifest_status in ("awaiting_approval", "planning"):
+                    run.status = "AWAITING_APPROVAL"
+                    run.log(
+                        "Antigravity session paused for HITL plan confirmation in Antigravity.",
+                        author="AGYBridge",
+                        level="warning",
+                    )
+                    run.broadcast("status_change", {
+                        "status": "AWAITING_APPROVAL",
+                        "harness": "agy",
+                        "conversation_id": run.agy_conversation_id,
+                    })
+                else:
+                    cost_report = run.get_cost_report()
+                    run.status = "COMPLETED"
+                    run.log(
+                        f"Antigravity session idle (conversation: {run.agy_conversation_id}).",
+                        author="AGYBridge",
+                        level="success",
+                    )
+                    run.broadcast("status_change", {
+                        "status": "COMPLETED",
+                        "harness": "agy",
+                        "conversation_id": run.agy_conversation_id,
+                        "final_movie_url": run.final_movie_url,
+                        "cost_report": cost_report,
+                    })
+
+        except asyncio.CancelledError:
+            run.status = "CANCELLED"
+            run.log("Antigravity bridge run cancelled.", author="AGYBridge", level="warning")
+            run.broadcast("status_change", {"status": "CANCELLED"})
+            raise
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            run.error = str(exc)
+            run.status = "FAILED"
+            run.log(f"Antigravity bridge error: {exc}", author="AGYBridge", level="error")
+            run.broadcast("status_change", {"status": "FAILED", "error": str(exc)})
+        finally:
+            try:
+                run.watcher.scan_folder()
+            except OSError:
+                pass
+            await run.watcher.stop()
 
     # ---- Turn 1: Planning & Grounding -> HITL Gate ----
 

@@ -30,11 +30,27 @@ from .reference_search import (
     DownloadedReference,
     FetchedThumbnail,
     build_contact_sheet,
+    build_reference_contact_sheet,
     download_full_res_candidate,
+    download_reference_images,
     download_winner_with_fallback,
     fetch_thumbnails_concurrently,
     search_reference_candidates,
 )
+
+__all__ = [
+    "ContactSheetSelection",
+    "build_contact_sheet",
+    "build_reference_contact_sheet",
+    "download_reference_images",
+    "evaluate_reference_image",
+    "fetch_multi_entity_references",
+    "reference_evaluator_tool_fn",
+    "search_and_download_reference",
+    "search_and_select_reference",
+    "select_best_from_contact_sheet",
+    "select_scene_references",
+]
 
 logger = logging.getLogger(__name__)
 

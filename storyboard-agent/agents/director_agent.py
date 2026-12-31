@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,6 +36,7 @@ from google.adk.sessions import DatabaseSessionService, InMemorySessionService
 from google.adk.workflow import START, FunctionNode
 
 from agents.executive_producer import execute_production_plan
+from agents.music_composer import compose_procedural_soundtrack_for_plan
 from agents.story_architect import (
     ProductionPlan,
     build_story_architect_plan,
@@ -64,9 +66,19 @@ from core.manifest import (
 from core.run_context import RunContext, get_current_config, get_current_run_context
 from tools import utils
 from tools.adk_tools import google_search_grounding
-from tools.bgm_tool import generate_bgm_track, mix_bgm_with_narration
+from tools.bgm_tool import (  # pylint: disable=unused-import
+    generate_bgm_track,
+    mix_bgm_with_narration,
+    select_or_generate_bgm,
+)
 from tools.intro_outro_tool import generate_intro_bumper, generate_outro_bumper
 from tools.media_tools import burn_subtitles, concatenate_scene_videos_tool_fn
+from tools.sfx_library_tool import mix_studio_sound_design
+from tools.text_overlay_tool import (
+    composite_timed_svg_overlays,
+    load_svg_overlays_manifest,
+    save_svg_overlays_manifest,
+)
 from tools.transcribe_tool import transcribe_audio_tool_fn, write_srt_from_transcript
 
 logger = logging.getLogger(__name__)
@@ -535,6 +547,77 @@ def shift_transcript_timestamps(
     return shifted
 
 
+def _resolve_planned_and_missing_scenes(
+    eff_out: Path,
+    completed_parts: List[str],
+    state: Optional[Dict[str, Any]],
+    planned_scene_count: Optional[int],
+) -> tuple[int, List[int], List[str]]:
+    """Return ``(planned_count, missing_scene_numbers, missing_scene_ids)`` for completeness gate."""
+    manifest_path = eff_out / "manifest.json"
+    manifest_obj: Optional[RunManifest] = None
+    if manifest_path.is_file():
+        try:
+            manifest_obj = load_manifest(manifest_path)
+        except Exception:  # pylint: disable=broad-exception-caught
+            manifest_obj = None
+
+    planned_nums: List[int] = []
+    if isinstance(state, dict):
+        state_scenes = state.get("storyboard_script") or (state.get("production_plan") or {}).get("scenes")
+        if isinstance(state_scenes, list) and state_scenes:
+            planned_nums = [
+                int(sc.get("part_number") or (idx + 1))
+                for idx, sc in enumerate(state_scenes)
+                if isinstance(sc, dict)
+            ]
+
+    if not planned_nums and manifest_obj is not None:
+        snap_scenes = manifest_obj.config_snapshot.get("planned_scenes")
+        if isinstance(snap_scenes, list) and snap_scenes:
+            planned_nums = [
+                int(sc.get("part_number") or (idx + 1))
+                for idx, sc in enumerate(snap_scenes)
+                if isinstance(sc, dict)
+            ]
+        elif manifest_obj.total_scenes > 0:
+            planned_nums = list(range(1, int(manifest_obj.total_scenes) + 1))
+
+    eff_planned_count = max(
+        int(planned_scene_count or 0),
+        len(planned_nums),
+        int(manifest_obj.total_scenes) if manifest_obj is not None else 0,
+    )
+    if not planned_nums and eff_planned_count > 0:
+        planned_nums = list(range(1, eff_planned_count + 1))
+
+    # Detect explicit missing scene numbers from ExecutiveProducer result, manifest, or filename cues
+    missing_nums: List[int] = []
+    if isinstance(state, dict) and isinstance(state.get("missing_scene_numbers"), list):
+        missing_nums = [int(n) for n in state["missing_scene_numbers"]]
+    elif planned_nums:
+        completed_nums: set[int] = set()
+        for part_path in completed_parts:
+            match = re.search(r"part_(\d+)", Path(part_path).name)
+            if match:
+                completed_nums.add(int(match.group(1)))
+        if manifest_obj is not None:
+            for entry in manifest_obj.scenes:
+                if (
+                    entry.status == "completed"
+                    and entry.scene_video_path
+                    and os.path.exists(entry.scene_video_path)
+                ):
+                    completed_nums.add(int(entry.scene_number))
+        if completed_nums:
+            missing_nums = [n for n in planned_nums if n not in completed_nums]
+        elif len(completed_parts) < eff_planned_count:
+            missing_nums = planned_nums[len(completed_parts) :]
+
+    missing_ids = [f"part_{n}" for n in sorted(set(missing_nums))]
+    return eff_planned_count, sorted(set(missing_nums)), missing_ids
+
+
 def assemble_master_movie(
     out_dir: Path | str,
     completed_part_videos: List[str],
@@ -547,6 +630,8 @@ def assemble_master_movie(
     color_bible: Optional[Dict[str, str]] = None,
     bgm_mood_prompt: Optional[str] = None,
     keep_intermediates: bool = False,
+    allow_partial_assembly: bool = False,
+    planned_scene_count: Optional[int] = None,
     config: Optional[StoryboardConfig] = None,
     state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -558,6 +643,73 @@ def assemble_master_movie(
     work_dir.mkdir(parents=True, exist_ok=True)
     target_lang = normalize_language_name(target_language or cfg.language.default_language)
     parts = [p for p in completed_part_videos if p and os.path.exists(p)]
+
+    # RV5 Completeness Gate (No Silent Incomplete Story):
+    # Refuse silent partial assembly & preserve work/ whenever planned chapters are missing!
+    eff_planned_count, missing_nums, missing_ids = _resolve_planned_and_missing_scenes(
+        eff_out=eff_out,
+        completed_parts=parts,
+        state=state,
+        planned_scene_count=planned_scene_count,
+    )
+    if eff_planned_count > len(parts) and not allow_partial_assembly:
+        recovery_cmd = f'python storyboard-agent/main.py resume --run-dir "{eff_out}"'
+        err_msg = (
+            f"Incomplete story: {len(parts)}/{eff_planned_count} scenes completed; "
+            f"missing {missing_ids or missing_nums}. Refusing silent partial assembly "
+            f"and preserving work/. Resume with: {recovery_cmd}"
+        )
+        logger.error("[DirectorWorkflow] %s", err_msg)
+
+        cost_report_path = str(eff_out / "cost_report.json")
+        ledger = get_current_ledger()
+        if ledger is not None:
+            ledger.save_report(cost_report_path)
+
+        manifest_path = eff_out / "manifest.json"
+        if manifest_path.is_file():
+            inc_manifest = load_manifest(manifest_path)
+        else:
+            run_ctx_inc = get_current_run_context()
+            inc_manifest = RunManifest(
+                run_id=run_ctx_inc.run_id if run_ctx_inc is not None else run_id,
+                title=title or topic,
+                target_language=target_lang,
+                total_scenes=eff_planned_count,
+            )
+        inc_manifest.status = "incomplete"
+        inc_manifest.error_message = err_msg
+        inc_manifest.work_dir_cleaned = False
+        inc_snap = dict(inc_manifest.config_snapshot)
+        inc_snap["missing_scene_numbers"] = missing_nums
+        inc_snap["missing_scene_ids"] = missing_ids
+        inc_snap["recovery_command"] = recovery_cmd
+        inc_manifest.config_snapshot = inc_snap
+        inc_manifest.artifacts.manifest_path = str(manifest_path)
+        if os.path.isfile(cost_report_path):
+            inc_manifest.artifacts.cost_report_path = cost_report_path
+        save_manifest(inc_manifest, manifest_path)
+
+        incomplete_payload: Dict[str, Any] = {
+            "status": "incomplete",
+            "error": err_msg,
+            "planned_scene_count": eff_planned_count,
+            "completed_scene_count": len(parts),
+            "missing_scene_numbers": missing_nums,
+            "missing_scene_ids": missing_ids,
+            "recovery_command": recovery_cmd,
+            "manifest_path": str(manifest_path),
+            "cost_report_path": cost_report_path,
+            "work_dir_cleaned": False,
+        }
+        if state is not None:
+            state["assembly_status"] = "incomplete"
+            state["missing_scene_numbers"] = missing_nums
+            state["missing_scene_ids"] = missing_ids
+            state["recovery_command"] = recovery_cmd
+            state["manifest_path"] = str(manifest_path)
+            state["cost_report_path"] = cost_report_path
+        return incomplete_payload
 
     if not parts:
         return {"status": "FAILED", "error": "No completed scene videos found for assembly."}
@@ -589,6 +741,32 @@ def assemble_master_movie(
     run_ctx = get_current_run_context()
 
     with attribution_scope(agent_name="DirectorWorkflow"):
+        # Compute chapter boundary timestamps across parts BEFORE stitching into master_clean.mp4
+        eff_transition = str(getattr(cfg.execution, "scene_transition", "fadewhite") or "none").strip().lower()
+        eff_trans_sec = float(getattr(cfg.execution, "scene_transition_sec", 0.45))
+        eff_scene_breath = float(getattr(cfg.execution, "scene_breath_sec", 0.65))
+        chapter_times: List[float] = []
+        part_start_map: Dict[int, float] = {}
+        chap_shift = (
+            max(0.0, eff_scene_breath)
+            if eff_transition in ("fadewhite", "fade")
+            else (
+                max(0.0, eff_scene_breath) - max(0.0, eff_trans_sec)
+                if eff_transition in ("slideleft", "smoothleft")
+                else 0.0
+            )
+        )
+        chap_cursor = 0.0
+        for p_idx, part_path in enumerate(parts):
+            p_dur = max(0.0, float(utils.get_video_duration(part_path)))
+            if p_idx > 0:
+                chapter_times.append(round(max(0.0, chap_cursor), 3))
+                chap_cursor = max(0.0, chap_cursor + chap_shift)
+            match_part = re.search(r"part_(\d+)", Path(part_path).name)
+            part_key = int(match_part.group(1)) if match_part else (p_idx + 1)
+            part_start_map[part_key] = round(max(0.0, chap_cursor), 3)
+            chap_cursor += p_dur
+
         # Step 1: Assemble master_clean.mp4 (unsubtitled clean master at unified 24fps + calm fadewhite pause)
         master_clean = concatenate_scene_videos_tool_fn(
             scene_video_paths=parts,
@@ -597,28 +775,30 @@ def assemble_master_movie(
             width=cfg.execution.output_width,
             height=cfg.execution.output_height,
             fps=cfg.execution.fps,
-            transition=str(getattr(cfg.execution, "scene_transition", "fadewhite") or "none"),
-            transition_sec=float(getattr(cfg.execution, "scene_transition_sec", 0.45)),
-            breath_sec=float(getattr(cfg.execution, "scene_breath_sec", 0.65)),
+            transition=eff_transition,
+            transition_sec=eff_trans_sec,
+            breath_sec=eff_scene_breath,
         )
         if not master_clean or not os.path.isfile(master_clean):
             return {"status": "FAILED", "error": "Master clean video assembly failed."}
 
-        # Step 2: Lyria 3.5 BGM (enabled by default in RV3, ducked cleanly at -22 dB under narration)
+        # Step 2: Optional Lyria 3.5 BGM with BACKLOG-05 reusable library selection (OFF by default!)
         bgm_applied = False
+        bgm_source = "disabled"
+        bgm_track_id: Optional[str] = None
         if cfg.bgm.enabled:
-            is_devotional = any(
-                kw in f"{topic} {eff_bgm_prompt}".lower()
-                for kw in ("bansuri", "tanpura", "devotional", "bhakti", "flute", "marathi", "krishna", "vitthal")
-            )
-            bgm_mood = "devotional" if is_devotional else "documentary"
             try:
-                bgm_track = generate_bgm_track(
-                    prompt=eff_bgm_prompt,
-                    mood=bgm_mood,
-                    output_dir=work_dir,
+                bgm_sel = select_or_generate_bgm(
+                    mood_prompt=eff_bgm_prompt,
+                    output_dir=str(work_dir),
+                    library_dir=str(getattr(cfg.bgm, "music_library_dir", "assets/bgm_library")),
+                    library_mode=str(getattr(cfg.bgm, "library_mode", "reuse_or_generate")),
+                    force_enable=False,
                     agent_name="DirectorWorkflow",
                 )
+                bgm_source = str(getattr(bgm_sel, "source", "failed"))
+                bgm_track_id = getattr(bgm_sel, "track_id", None)
+                bgm_track = getattr(bgm_sel, "audio_path", None)
                 if bgm_track and os.path.isfile(bgm_track):
                     mixed_path = str(work_dir / "master_clean_bgm.mp4")
                     mixed = mix_bgm_with_narration(
@@ -631,7 +811,78 @@ def assemble_master_movie(
                         os.replace(mixed, master_clean)
                         bgm_applied = True
             except Exception as exc:  # pylint: disable=broad-exception-caught
-                logger.warning("Lyria BGM generation/mix skipped cleanly (%s).", exc)
+                logger.warning("Lyria/library BGM selection/mix skipped cleanly (%s).", exc)
+
+        # Step 2.5: RV6 Code-Composed Procedural Soundtrack ($0.00) + Studio SFX / Ambient Bed
+        studio_ambient_applied = False
+        procedural_music_applied = False
+        procedural_music_path: Optional[str] = None
+        want_proc_music = bool(getattr(cfg.bgm, "procedural_music_enabled", True)) and not bgm_applied
+        want_ambient = bool(getattr(cfg.audio, "enable_ambient_bed", True)) and not bgm_applied
+        want_chapter_swell = bool(getattr(cfg.audio, "enable_chapter_swell", True)) and bool(chapter_times)
+
+        if want_proc_music and bool(getattr(cfg.audio, "enable_sfx_library", True)):
+            try:
+                planned_for_music: List[Dict[str, Any]] = []
+                if isinstance(state, dict):
+                    planned_for_music = list(
+                        state.get("storyboard_script")
+                        or (state.get("production_plan") or {}).get("scenes")
+                        or []
+                    )
+                if not planned_for_music and manifest_path.is_file():
+                    try:
+                        m_for_music = load_manifest(manifest_path)
+                        planned_for_music = list(m_for_music.config_snapshot.get("planned_scenes") or [])
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        planned_for_music = []
+                body_dur = max(1.0, float(utils.get_video_duration(master_clean)))
+                music_res = compose_procedural_soundtrack_for_plan(
+                    scenes=planned_for_music,
+                    duration_sec=body_dur,
+                    output_path=str(work_dir / "procedural_soundtrack.wav"),
+                    title=eff_title,
+                    default_mood_hint=eff_bgm_prompt,
+                    save_to_library=True,
+                    use_llm=False,
+                    config=cfg,
+                )
+                if (
+                    music_res.status == "success"
+                    and music_res.audio_path
+                    and os.path.isfile(music_res.audio_path)
+                ):
+                    procedural_music_path = music_res.audio_path
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logger.warning("Procedural musical soundtrack skipped cleanly (%s).", exc)
+
+        if bool(getattr(cfg.audio, "enable_sfx_library", True)) and (
+            procedural_music_path or want_ambient or want_chapter_swell
+        ):
+            try:
+                sfx_master = mix_studio_sound_design(
+                    video_path=master_clean,
+                    draw_windows=None,
+                    transition_times=None,
+                    callout_times=None,
+                    chapter_times=chapter_times if want_chapter_swell else None,
+                    enable_ambient_bed=want_ambient or bool(procedural_music_path),
+                    enable_marker_foley=False,
+                    enable_whoosh=False,
+                    enable_callout_pop=False,
+                    enable_chapter_swell=want_chapter_swell,
+                    music_bed_path=procedural_music_path,
+                    music_bed_volume_db=float(getattr(cfg.bgm, "procedural_music_volume_db", -22.0)),
+                    output_path=master_clean,
+                    library_dir=getattr(cfg.audio, "sfx_library_dir", None),
+                    config=cfg,
+                )
+                if sfx_master and os.path.isfile(sfx_master):
+                    master_clean = sfx_master
+                    procedural_music_applied = bool(procedural_music_path)
+                    studio_ambient_applied = want_ambient or procedural_music_applied
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logger.warning("Studio ambient/chapter SFX mix skipped cleanly (%s).", exc)
 
         # Step 3: Single-pass gemini-transcribe-1 on story body FIRST (so transcribe never sees bumper chimes!)
         audio_for_transcribe = extract_video_audio_track(master_clean, str(work_dir))
@@ -748,11 +999,49 @@ def assemble_master_movie(
                     intro_dur_actual = 0.0
                     outro_dur_actual = 0.0
 
+        # Step 3.75: RV7 Deferred Timed SVG Overlays onto working copy (keeps master_clean.mp4 100% callout-free!)
+        svg_overlays_json_path = eff_out / "svg_overlays.json"
+        video_for_delivery = master_clean
+        deferred_svg_applied = False
+        if svg_overlays_json_path.is_file():
+            raw_overlays = load_svg_overlays_manifest(svg_overlays_json_path)
+            if raw_overlays:
+                resolved_overlays: List[Dict[str, Any]] = []
+                for entry in raw_overlays:
+                    overlay_item = dict(entry)
+                    if not overlay_item.get("timing_resolved"):
+                        scene_num = int(overlay_item.get("scene_number") or 1)
+                        scene_offset = float(part_start_map.get(scene_num, 0.0))
+                        local_s = float(
+                            overlay_item.get("scene_local_start_sec", overlay_item.get("start_sec", 0.0))
+                        )
+                        local_e = float(
+                            overlay_item.get("scene_local_end_sec", overlay_item.get("end_sec", 0.0))
+                        )
+                        if local_e <= local_s and overlay_item.get("duration_sec"):
+                            local_e = local_s + float(overlay_item["duration_sec"])
+                        overlay_item["start_sec"] = round(scene_offset + intro_dur_actual + local_s, 3)
+                        overlay_item["end_sec"] = round(scene_offset + intro_dur_actual + local_e, 3)
+                        overlay_item["timing_resolved"] = True
+                    resolved_overlays.append(overlay_item)
+                save_svg_overlays_manifest(resolved_overlays, svg_overlays_json_path)
+                try:
+                    comp_out = composite_timed_svg_overlays(
+                        video_path=master_clean,
+                        overlays=resolved_overlays,
+                        output_path=str(work_dir / f"master_with_svg_{target_lang}.mp4"),
+                    )
+                    if comp_out and os.path.isfile(comp_out):
+                        video_for_delivery = comp_out
+                        deferred_svg_applied = True
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    logger.warning("Deferred timed SVG compositing skipped cleanly (%s).", exc)
+
         # Step 4: Burn UTF-8 dynamic word-pop ASS subtitles (HarfBuzz shaping=complex + Color Bible accent!)
         master_subtitled = str(eff_out / f"master_subtitled_{target_lang}.mp4")
         if os.path.isfile(srt_path) or transcript_doc is not None:
             burned = burn_subtitles(
-                video_path=master_clean,
+                video_path=video_for_delivery,
                 srt_path=srt_path if os.path.isfile(srt_path) else None,
                 output_path=master_subtitled,
                 language=target_lang,
@@ -761,7 +1050,10 @@ def assemble_master_movie(
                 word_pop=bool(getattr(cfg.subtitles, "word_pop_enabled", True)),
                 words_per_chunk=int(getattr(cfg.subtitles, "words_per_chunk", 4)),
             )
-            final_video = burned if (burned and os.path.isfile(burned)) else master_clean
+            final_video = burned if (burned and os.path.isfile(burned)) else video_for_delivery
+        elif video_for_delivery != master_clean and os.path.isfile(video_for_delivery):
+            shutil.copy2(video_for_delivery, master_subtitled)
+            final_video = master_subtitled
         else:
             final_video = master_clean
 
@@ -789,6 +1081,7 @@ def assemble_master_movie(
         snap_final = dict(manifest.config_snapshot)
         snap_final["intro_duration_sec"] = intro_dur_actual
         snap_final["outro_duration_sec"] = outro_dur_actual
+        snap_final["color_bible"] = dict(eff_color_bible)
         manifest.config_snapshot = snap_final
         manifest.artifacts.manifest_path = str(manifest_path)
         manifest.artifacts.master_clean_video_path = master_clean
@@ -796,6 +1089,8 @@ def assemble_master_movie(
             manifest.artifacts.transcript_path = transcript_path
         if os.path.isfile(cost_report_path):
             manifest.artifacts.cost_report_path = cost_report_path
+        if svg_overlays_json_path.is_file():
+            manifest.artifacts.svg_overlays_path = str(svg_overlays_json_path)
         if os.path.isfile(srt_path):
             manifest.artifacts.subtitles_srt[target_lang] = srt_path
         manifest.artifacts.master_subtitled_videos[target_lang] = final_video
@@ -823,6 +1118,14 @@ def assemble_master_movie(
         "manifest_path": str(manifest_path),
         "duration_seconds": round(float(duration_sec), 3),
         "bgm_applied": bgm_applied,
+        "bgm_source": bgm_source,
+        "bgm_track_id": bgm_track_id,
+        "deferred_svg_applied": deferred_svg_applied,
+        "svg_overlays_path": str(svg_overlays_json_path) if svg_overlays_json_path.is_file() else None,
+        "procedural_music_applied": procedural_music_applied,
+        "procedural_music_path": procedural_music_path,
+        "studio_ambient_applied": studio_ambient_applied,
+        "chapter_times": chapter_times,
         "accent_hex": accent_hex,
         "intro_duration_sec": intro_dur_actual,
         "outro_duration_sec": outro_dur_actual,
@@ -856,6 +1159,7 @@ def assemble_master_movie_node(ctx: Context) -> str:
         color_bible=ctx.state.get("color_bible"),
         bgm_mood_prompt=ctx.state.get("bgm_mood_prompt"),
         keep_intermediates=bool(ctx.state.get("keep_intermediates", False)),
+        allow_partial_assembly=bool(ctx.state.get("allow_partial_assembly", False)),
         config=cfg,
         state=ctx.state,
     )

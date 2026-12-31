@@ -18,12 +18,14 @@ from core.pricing_registry import PricingRegistry
 from core.run_context import create_run_context, run_context_scope
 from state import PanelPlan, ScenePlan
 from tools.grid_panel_tool import (
+    _prepare_reference_image_part,
     build_grid_prompt,
     evaluate_grid_quality,
     generate_storyboard_grid,
     generate_storyboard_grid_2x2,
     generate_storyboard_grid_3x2,
     lift_near_white_paper_floor,
+    normalize_reference_image_to_png,
     resolve_grid_layout,
     slice_2x2_grid_into_panels,
     slice_3x2_grid_into_panels,
@@ -871,3 +873,199 @@ class TestGridPanelTool:
         sugg = qa_report.panel_assessments[0].suggested_callout
         assert sugg is not None
         assert sugg["y_pct"] <= 18.0
+
+    def test_reference_normalization_webp_rgba_palette_cmyk_oversized_and_corrupt_skip(
+        self, tmp_path: Path
+    ) -> None:
+        """RV5: Verify WebP/RGBA/LA/P/CMYK refs normalize to RGB PNG <=1024px & corrupt files skip cleanly."""
+        norm_out = tmp_path / "normalized"
+
+        # 1. Transparent RGBA .webp (with transparent corners + crimson center)
+        webp_rgba = Image.new("RGBA", (400, 300), (0, 0, 0, 0))
+        for x_pos in range(150, 250):
+            for y_pos in range(100, 200):
+                webp_rgba.putpixel((x_pos, y_pos), (198, 40, 40, 255))
+        webp_path = tmp_path / "bretton_woods_ref.webp"
+        webp_rgba.save(webp_path, format="WEBP")
+
+        # 2. RGBA PNG with transparent corner
+        rgba_path = tmp_path / "icon_rgba.png"
+        rgba_img = Image.new("RGBA", (320, 240), (20, 80, 180, 0))
+        rgba_img.paste(Image.new("RGBA", (100, 100), (230, 138, 0, 255)), (110, 70))
+        rgba_img.save(rgba_path, format="PNG")
+
+        # 3. LA (grayscale + alpha) & Palette (P) with transparency
+        la_path = tmp_path / "sketch_la.png"
+        Image.new("LA", (200, 200), (40, 0)).save(la_path, format="PNG")
+
+        pal_path = tmp_path / "diagram_palette.png"
+        pal_img = Image.new("P", (180, 180), color=0)
+        pal_img.putpalette([0, 0, 0, 230, 138, 0] + [0] * (254 * 3))
+        pal_img.save(pal_path, format="PNG", transparency=0)
+
+        # 4. CMYK JPEG (oversized 2048x1024 to test proportional resize <= 1024)
+        cmyk_path = tmp_path / "archive_cmyk.jpg"
+        Image.new("CMYK", (2048, 1024), (0, 128, 255, 20)).save(cmyk_path, format="JPEG")
+
+        # 5. Corrupt & missing files
+        corrupt_path = tmp_path / "broken_ref.webp"
+        corrupt_path.write_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8not-valid-bytes!!!")
+        missing_path = tmp_path / "does_not_exist.png"
+
+        # Verify normalize_reference_image_to_png on every format
+        norm_webp = normalize_reference_image_to_png(str(webp_path), output_dir=str(norm_out))
+        assert norm_webp is not None and norm_webp.endswith(".png")
+        with Image.open(norm_webp) as out_webp:
+            assert out_webp.format == "PNG"
+            assert out_webp.mode == "RGB"
+            # Transparent corner composited onto pure #FFFFFF
+            assert out_webp.getpixel((5, 5)) == (255, 255, 255)
+            # Center crimson preserved (allowing minor lossy WebP compression)
+            center_r, center_g, center_b = out_webp.getpixel((200, 150))
+            assert center_r > 170 and center_g < 70 and center_b < 70
+
+        for src_path in (rgba_path, la_path, pal_path):
+            norm_p = normalize_reference_image_to_png(str(src_path), output_dir=str(norm_out))
+            assert norm_p is not None and Path(norm_p).is_file()
+            with Image.open(norm_p) as out_img:
+                assert out_img.format == "PNG"
+                assert out_img.mode == "RGB"
+                assert out_img.getpixel((2, 2)) == (255, 255, 255)
+
+        norm_cmyk = normalize_reference_image_to_png(
+            str(cmyk_path), output_dir=str(norm_out), max_dim=1024
+        )
+        assert norm_cmyk is not None
+        with Image.open(norm_cmyk) as out_cmyk:
+            assert out_cmyk.format == "PNG"
+            assert out_cmyk.mode == "RGB"
+            assert out_cmyk.size == (1024, 512)
+
+        assert normalize_reference_image_to_png(str(corrupt_path), output_dir=str(norm_out)) is None
+        assert normalize_reference_image_to_png(str(missing_path), output_dir=str(norm_out)) is None
+
+        # Verify _prepare_reference_image_part emits clean image/png types.Part & skips corrupt
+        webp_part = _prepare_reference_image_part(str(webp_path))
+        assert webp_part is not None
+        assert webp_part.inline_data is not None
+        assert webp_part.inline_data.mime_type == "image/png"
+        assert bytes(webp_part.inline_data.data).startswith(b"\x89PNG\r\n\x1a\n")
+        assert _prepare_reference_image_part(str(corrupt_path)) is None
+
+        # Verify end-to-end generate_storyboard_grid wires _prepare_reference_image_part cleanly
+        fake_models = _FakeModelsAPI(
+            [
+                SimpleNamespace(
+                    parts=[_FakeImagePart(_make_png_bytes(640, 360))],
+                    usage_metadata=None,
+                ),
+                SimpleNamespace(
+                    parts=[_FakeImagePart(_make_png_bytes(640, 360))],
+                    usage_metadata=None,
+                ),
+            ]
+        )
+        fake_client = SimpleNamespace(models=fake_models)
+        plan = {
+            "scene_number": 2,
+            "description": "Bretton Woods 1944 conference",
+            "panels": ["Delegates at Mount Washington Hotel", "Gold bars backing USD"],
+        }
+
+        # Mix of WebP, RGBA, CMYK + corrupt file -> corrupt skipped, all 3 sent as clean RGB PNGs
+        out_grid = generate_storyboard_grid(
+            scene_plan=plan,
+            reference_image_paths=[
+                str(webp_path),
+                str(corrupt_path),
+                str(rgba_path),
+                str(cmyk_path),
+            ],
+            layout="2x2",
+            output_dir=str(tmp_path / "grid_out"),
+            client=fake_client,
+        )
+        assert out_grid is not None and Path(out_grid).is_file()
+        sent_contents = fake_models.calls[0]["contents"]
+        # 1 prompt string + 3 valid normalized PNG parts (corrupt_path cleanly skipped!)
+        assert len(sent_contents) == 4
+        for ref_part in sent_contents[1:]:
+            assert ref_part.inline_data.mime_type == "image/png"
+            with Image.open(io.BytesIO(ref_part.inline_data.data)) as decoded_ref:
+                assert decoded_ref.format == "PNG"
+                assert decoded_ref.mode == "RGB"
+                assert max(decoded_ref.size) <= 1024
+
+        # All-corrupt references -> cleanly falls back to ref-free prompt with 0 attached image parts
+        out_corrupt_only = generate_storyboard_grid(
+            scene_plan=plan,
+            reference_image_paths=[str(corrupt_path), str(missing_path)],
+            layout="2x2",
+            output_dir=str(tmp_path / "grid_out_corrupt"),
+            client=fake_client,
+        )
+        assert out_corrupt_only is not None
+        assert len(fake_models.calls[1]["contents"]) == 1
+        assert "Use the attached reference image" not in fake_models.calls[1]["contents"][0]
+
+    def test_build_grid_prompt_accepts_planned_scene_subscenes_and_title_synopsis(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression test (#257): manifest PlannedScene dicts using 'subscenes' + 'title'/'synopsis'."""
+        planned_scene_dict = {
+            "part_number": 3,
+            "scene_id": "part_3",
+            "title": "Who Decides the Rate Every Millisecond?",
+            "synopsis": "Decentralized interbank market makers and bid-ask spreads.",
+            "subscenes": [
+                {
+                    "subscene_number": 1,
+                    "visual_description": "Minimalist world map linking New York, London, Mumbai, Singapore",
+                },
+                {
+                    "subscene_number": 2,
+                    "visual_description": "Classical bank between lower emerald intake and higher saffron outflow",
+                },
+                {
+                    "subscene_number": 3,
+                    "visual_description": "Opposing emerald and saffron order-book depth blocks feeding a central gear",
+                },
+                {
+                    "subscene_number": 4,
+                    "visual_description": "Concentric ripple rings from wholesale bank gears to traveler smartphone",
+                },
+            ],
+        }
+        prompt = build_grid_prompt(planned_scene_dict, layout="2x2")
+        assert "Sequential action progression beat" not in prompt
+        assert "Minimalist world map linking New York, London, Mumbai, Singapore" in prompt
+        assert "Classical bank between lower emerald intake and higher saffron outflow" in prompt
+        assert "Opposing emerald and saffron order-book depth blocks feeding a central gear" in prompt
+        assert "Concentric ripple rings from wholesale bank gears to traveler smartphone" in prompt
+
+        # Also verify object-style PlannedScene (with partial subscenes -> uses title: synopsis context)
+        partial_obj = SimpleNamespace(
+            part_number=4,
+            title="Supply, Demand & Current Account",
+            synopsis="India dollar inflows vs oil import outflows.",
+            subscenes=[
+                SimpleNamespace(visual_description="Stylized India map basin with emerald inflow pipe"),
+            ],
+        )
+        partial_prompt = build_grid_prompt(partial_obj, layout="2x2")
+        assert "Stylized India map basin with emerald inflow pipe" in partial_prompt
+        assert "Supply, Demand & Current Account" in partial_prompt
+
+        # Verify generate_storyboard_grid picks up part_number for filename prefix
+        fake_models = _FakeModelsAPI(
+            [SimpleNamespace(parts=[_FakeImagePart(_make_png_bytes(640, 360))], usage_metadata=None)]
+        )
+        out_path = generate_storyboard_grid(
+            scene_plan=planned_scene_dict,
+            layout="2x2",
+            output_dir=str(tmp_path / "out_subscenes"),
+            client=SimpleNamespace(models=fake_models),
+        )
+        assert out_path is not None
+        assert "scene_3_grid_2x2" in Path(out_path).name
+        assert "Minimalist world map linking New York" in fake_models.calls[0]["contents"][0]

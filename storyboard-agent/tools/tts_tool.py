@@ -1,23 +1,25 @@
-"""TTS Audio Generation, Single-Pass Scene Alignment & Locked User-Audio Slicing Tool.
+"""TTS Audio Generation, Single-Pass Dual-Voice Scene Alignment & Locked Audio Slicing.
 
 Features:
-- Defaults to ``gemini-3.8-flash-tts`` with voice ``Sulafat`` (configurable via
-  ``StoryboardConfig`` to ``gemini-3.8-flash-lite-tts`` or any supported voice).
+- Defaults to ``gemini-3.8-flash-tts`` with primary voice ``Sulafat`` (``Host``),
+  secondary voice ``Puck`` (``CoHost``), and relaxed documentary cadence
+  (``speaking_rate=0.88``) via ``StoryboardConfig``.
 - Uses official Gemini 3.8 TTS prompting via ``types.Part(text=..., speech_metadata=
-  types.SpeechMetadata(style=...))`` and ``types.SpeechConfig(voice_config=...,
-  language_code=...)`` — zero legacy ``[voice direction: ...]`` brackets and zero
-  robotic over-prompting meta-instructions.
-- Preserves native Gemini 3.8 angle-bracket speech cues (``<short pause>``,
-  ``<breath>``) intact inside transcript text.
-- ``synthesize_scene_narration_and_align`` (RV3): joins all beats of a scene
-  with ``<short pause>`` for **1 single continuous TTS synthesis pass**, applies
-  broadcast voice mastering (when enabled), runs ``gemini-transcribe-1`` for
-  exact word timestamps, aligns every beat boundary sequentially via fuzzy word
-  matching + pause-gap anchoring (with proportional fallback), and slices exact
-  per-beat WAV files!
+  types.SpeechMetadata(speaker=..., style=...))`` and ``types.SpeechConfig(...)``
+  — zero legacy ``[voice direction: ...]`` brackets and zero robotic meta-prompts.
+- **RV6 Dual-Voice Per-Beat Modulation**: when ``dual_voice_enabled=True`` and
+  >= 2 distinct speakers appear in ``beat_speakers``, configures Gemini 3.8
+  ``MultiSpeakerVoiceConfig`` (mutually exclusive with ``voice_config``, paired
+  cleanly with ``language_code``) and sends separate per-beat ``types.Part``
+  entries inside ONE single-pass ``generate_content`` call ($0.00 extra cost!).
+  In single-voice mode, still sends per-beat ``types.Part`` with per-beat
+  ``SpeechMetadata(style=...)`` so every beat keeps distinct vocal modulation.
+- ``synthesize_scene_narration_and_align`` appends ``<short pause>`` after
+  beats ``1..N-1``, masters audio (when enabled), runs ``gemini-transcribe-1``
+  for exact word timestamps, aligns every beat boundary sequentially, and slices
+  exact per-beat WAV files.
 - Provides ``slice_user_audio_segment(...)`` for locked user-audio mode
-  (``audio_locked=True``), slicing the user's original recording losslessly with
-  zero re-synthesis.
+  (``audio_locked=True``), slicing user recordings losslessly with zero re-synthesis.
 """
 
 from __future__ import annotations
@@ -63,6 +65,11 @@ class SceneNarrationResult(BaseModel):
     transcript: Optional[TranscriptDocument] = None
     model_id: str = "gemini-3.8-flash-tts"
     voice: str = "Sulafat"
+    secondary_voice: Optional[str] = None
+    dual_voice: bool = False
+    beat_speakers: List[str] = Field(default_factory=list)
+    beat_styles: List[str] = Field(default_factory=list)
+    speaking_rate: float = 0.88
     language: str = "english"
     mastered: bool = False
 
@@ -100,10 +107,46 @@ def _build_delivery_style(
         if style_direction and style_direction.strip()
         else DEFAULT_STYLE_DIRECTION
     )
-    if speaking_rate is not None and abs(speaking_rate - 1.0) > 0.02:
-        pace_hint = "slightly brisk pace" if speaking_rate > 1.0 else "slightly unhurried pace"
-        eff_style = f"{eff_style}, {pace_hint}"
+    if speaking_rate is not None and abs(float(speaking_rate) - 1.0) > 0.02:
+        rate_val = float(speaking_rate)
+        low_style = eff_style.lower()
+        if rate_val > 1.0:
+            if "brisk" not in low_style and "fast" not in low_style:
+                eff_style = f"{eff_style}, slightly brisk pace"
+        else:
+            if "unhurried" not in low_style and "slower" not in low_style and "slow" not in low_style:
+                pace_hint = "calm unhurried slower pace" if rate_val <= 0.90 else "slightly unhurried pace"
+                eff_style = f"{eff_style}, {pace_hint}"
     return eff_style
+
+
+def _normalize_speaker_label(
+    raw_speaker: Optional[str],
+    primary_speaker: str,
+    secondary_speaker: str,
+) -> str:
+    """Canonicalize a beat speaker label onto configured primary/secondary names when matching."""
+    cleaned = (raw_speaker or "").strip()
+    if not cleaned:
+        return primary_speaker
+    compact = re.sub(r"[\s_-]+", "", cleaned).lower()
+    prim_compact = re.sub(r"[\s_-]+", "", primary_speaker).lower()
+    sec_compact = re.sub(r"[\s_-]+", "", secondary_speaker).lower()
+    if compact == prim_compact:
+        return primary_speaker
+    if compact == sec_compact:
+        return secondary_speaker
+    return cleaned
+
+
+def _format_beat_text(beat_text: str, is_last: bool) -> str:
+    """Append ``<short pause>`` after non-final beats for crisp turn-boundary alignment."""
+    cleaned = (beat_text or "").strip()
+    if is_last or not cleaned:
+        return cleaned
+    if cleaned.lower().endswith("<short pause>"):
+        return cleaned
+    return f"{cleaned} <short pause>"
 
 
 def build_tts_content(
@@ -111,6 +154,7 @@ def build_tts_content(
     language: str = "english",
     style_direction: Optional[str] = None,
     speaking_rate: Optional[float] = None,
+    speaker: Optional[str] = None,
 ) -> Tuple[List[types.Content], str, str]:
     """Build official Gemini 3.8 TTS ``Content`` using ``Part.speech_metadata``."""
     clean_text = text.strip()
@@ -119,14 +163,155 @@ def build_tts_content(
 
     speech_meta_cls = getattr(types, "SpeechMetadata", None)
     if speech_meta_cls is not None:
+        meta_kwargs: Dict[str, Any] = {"style": eff_style}
+        if speaker and speaker.strip():
+            meta_kwargs["speaker"] = speaker.strip()
         part = types.Part(
             text=clean_text,
-            speech_metadata=speech_meta_cls(style=eff_style),
+            speech_metadata=speech_meta_cls(**meta_kwargs),
         )
     else:
         part = types.Part(text=f"Speak with {eff_style}: {clean_text}")
 
     return [types.Content(role="user", parts=[part])], eff_style, bcp47_lang
+
+
+def build_scene_tts_request(
+    beats: Sequence[str],
+    language: str = "english",
+    voice: str = "Sulafat",
+    secondary_voice: str = "Puck",
+    primary_speaker: str = "Host",
+    secondary_speaker: str = "CoHost",
+    style_direction: Optional[str] = None,
+    beat_speakers: Optional[Sequence[Optional[str]]] = None,
+    beat_styles: Optional[Sequence[Optional[str]]] = None,
+    dual_voice_enabled: bool = True,
+    speaking_rate: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Build single-pass multi-Part ``Content`` and ``SpeechConfig`` for a multi-beat scene.
+
+    - Dual-voice mode activates when ``dual_voice_enabled=True`` AND >= 2 distinct
+      speakers appear across non-empty beats, emitting Gemini 3.8
+      ``MultiSpeakerVoiceConfig`` (mutually exclusive with ``voice_config``) +
+      ``language_code`` + per-beat ``SpeechMetadata(speaker=..., style=...)``.
+    - Single-voice mode emits ``VoiceConfig`` + ``language_code`` + per-beat
+      ``SpeechMetadata(style=...)`` so every beat still receives its own delivery
+      style and speaking-rate pacing.
+    """
+    bcp47_lang = language_to_bcp47(language)
+    speech_meta_cls = getattr(types, "SpeechMetadata", None)
+
+    active_beats: List[Tuple[str, str, str]] = []
+    for idx, raw_beat in enumerate(beats):
+        clean_beat = (raw_beat or "").strip()
+        if not clean_beat:
+            continue
+        raw_spk = beat_speakers[idx] if (beat_speakers is not None and idx < len(beat_speakers)) else None
+        norm_spk = _normalize_speaker_label(raw_spk, primary_speaker, secondary_speaker)
+        raw_style = beat_styles[idx] if (beat_styles is not None and idx < len(beat_styles)) else None
+        beat_style = _build_delivery_style(
+            raw_style if (raw_style and str(raw_style).strip()) else style_direction,
+            speaking_rate=speaking_rate,
+        )
+        active_beats.append((clean_beat, norm_spk, beat_style))
+
+    distinct_speakers: List[str] = []
+    for _, spk, _ in active_beats:
+        if spk not in distinct_speakers:
+            distinct_speakers.append(spk)
+
+    multi_speaker_cls = getattr(types, "MultiSpeakerVoiceConfig", None)
+    speaker_voice_cls = getattr(types, "SpeakerVoiceConfig", None)
+    use_dual_voice = bool(
+        dual_voice_enabled
+        and len(distinct_speakers) >= 2
+        and multi_speaker_cls is not None
+        and speaker_voice_cls is not None
+        and speech_meta_cls is not None
+    )
+
+    resolved_speakers: List[str] = []
+    resolved_styles: List[str] = []
+    parts: List[types.Part] = []
+
+    if use_dual_voice:
+        # Map exact 2 speakers onto primary/secondary voices (Gemini API requires exactly 2 configs).
+        if primary_speaker in distinct_speakers and secondary_speaker in distinct_speakers:
+            spk_a, spk_b = primary_speaker, secondary_speaker
+        elif primary_speaker in distinct_speakers:
+            spk_a = primary_speaker
+            spk_b = next(s for s in distinct_speakers if s != primary_speaker)
+        elif secondary_speaker in distinct_speakers:
+            spk_a = next(s for s in distinct_speakers if s != secondary_speaker)
+            spk_b = secondary_speaker
+        else:
+            spk_a, spk_b = distinct_speakers[0], distinct_speakers[1]
+
+        for idx, (beat_text, spk, beat_style) in enumerate(active_beats):
+            assigned_spk = spk_a if spk == spk_a else spk_b
+            part_text = _format_beat_text(beat_text, is_last=idx == len(active_beats) - 1)
+            parts.append(
+                types.Part(
+                    text=part_text,
+                    speech_metadata=speech_meta_cls(speaker=assigned_spk, style=beat_style),
+                )
+            )
+            resolved_speakers.append(assigned_spk)
+            resolved_styles.append(beat_style)
+
+        speech_config = types.SpeechConfig(
+            language_code=bcp47_lang,
+            multi_speaker_voice_config=multi_speaker_cls(
+                speaker_voice_configs=[
+                    speaker_voice_cls(
+                        speaker=spk_a,
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
+                        ),
+                    ),
+                    speaker_voice_cls(
+                        speaker=spk_b,
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=secondary_voice)
+                        ),
+                    ),
+                ]
+            ),
+        )
+        speaker_voice_map = {spk_a: voice, spk_b: secondary_voice}
+    else:
+        for idx, (beat_text, spk, beat_style) in enumerate(active_beats):
+            part_text = _format_beat_text(beat_text, is_last=idx == len(active_beats) - 1)
+            if speech_meta_cls is not None:
+                parts.append(
+                    types.Part(
+                        text=part_text,
+                        speech_metadata=speech_meta_cls(style=beat_style),
+                    )
+                )
+            else:
+                parts.append(types.Part(text=f"Speak with {beat_style}: {part_text}"))
+            resolved_speakers.append(spk)
+            resolved_styles.append(beat_style)
+
+        speech_config = types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
+            ),
+            language_code=bcp47_lang,
+        )
+        speaker_voice_map = {primary_speaker: voice}
+
+    return {
+        "contents": [types.Content(role="user", parts=parts)],
+        "speech_config": speech_config,
+        "language_code": bcp47_lang,
+        "dual_voice": use_dual_voice,
+        "speakers": resolved_speakers,
+        "styles": resolved_styles,
+        "speaker_voice_map": speaker_voice_map,
+    }
 
 
 def synthesize_tts_audio(
@@ -145,9 +330,17 @@ def synthesize_tts_audio(
     subscene_id: Optional[str] = None,
     agent_name: Optional[str] = None,
     genai_client: Optional[Any] = None,
+    beats: Optional[Sequence[str]] = None,
+    beat_speakers: Optional[Sequence[Optional[str]]] = None,
+    beat_styles: Optional[Sequence[Optional[str]]] = None,
+    dual_voice_enabled: Optional[bool] = None,
+    secondary_voice: Optional[str] = None,
+    primary_speaker: Optional[str] = None,
+    secondary_speaker: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Synthesize speech audio and return structured artifact metadata."""
-    if not text or not text.strip():
+    """Synthesize single- or dual-voice speech audio and return structured artifact metadata."""
+    active_beats = [b for b in (beats or []) if (b or "").strip()]
+    if not active_beats and (not text or not text.strip()):
         logger.warning("Empty narration text provided to TTS.")
         return None
 
@@ -161,6 +354,14 @@ def synthesize_tts_audio(
 
     eff_model = model_id or cfg.models.tts
     eff_voice = voice or voice_name or cfg.tts.voice
+    eff_secondary_voice = secondary_voice or getattr(cfg.tts, "secondary_voice", "Puck")
+    eff_primary_speaker = primary_speaker or getattr(cfg.tts, "primary_speaker", "Host")
+    eff_secondary_speaker = secondary_speaker or getattr(cfg.tts, "secondary_speaker", "CoHost")
+    eff_dual_enabled = (
+        bool(dual_voice_enabled)
+        if dual_voice_enabled is not None
+        else bool(getattr(cfg.tts, "dual_voice_enabled", True))
+    )
     eff_lang_raw = (
         language
         if language is not None and str(language).strip()
@@ -168,21 +369,46 @@ def synthesize_tts_audio(
     )
     eff_language = normalize_language_name(eff_lang_raw, cfg.language.default_language)
     eff_direction = style_direction if style_direction is not None else voice_direction
-    eff_rate = speaking_rate if speaking_rate is not None else cfg.tts.speaking_rate
+    eff_rate = float(speaking_rate) if speaking_rate is not None else float(cfg.tts.speaking_rate)
 
-    contents, resolved_style, bcp47_lang = build_tts_content(
-        text=text,
-        language=eff_language,
-        style_direction=eff_direction,
-        speaking_rate=eff_rate,
-    )
-
-    speech_config = types.SpeechConfig(
-        voice_config=types.VoiceConfig(
-            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=eff_voice)
-        ),
-        language_code=bcp47_lang,
-    )
+    if beats is not None or beat_speakers is not None or beat_styles is not None:
+        beat_list = list(beats) if beats is not None else [text]
+        req_payload = build_scene_tts_request(
+            beats=beat_list,
+            language=eff_language,
+            voice=eff_voice,
+            secondary_voice=eff_secondary_voice,
+            primary_speaker=eff_primary_speaker,
+            secondary_speaker=eff_secondary_speaker,
+            style_direction=eff_direction,
+            beat_speakers=beat_speakers,
+            beat_styles=beat_styles,
+            dual_voice_enabled=eff_dual_enabled,
+            speaking_rate=eff_rate,
+        )
+        contents = req_payload["contents"]
+        speech_config = req_payload["speech_config"]
+        bcp47_lang = req_payload["language_code"]
+        used_dual_voice = bool(req_payload["dual_voice"])
+        resolved_speakers = list(req_payload["speakers"])
+        resolved_styles = list(req_payload["styles"])
+        resolved_style = resolved_styles[0] if resolved_styles else _build_delivery_style(eff_direction, eff_rate)
+    else:
+        contents, resolved_style, bcp47_lang = build_tts_content(
+            text=text,
+            language=eff_language,
+            style_direction=eff_direction,
+            speaking_rate=eff_rate,
+        )
+        speech_config = types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=eff_voice)
+            ),
+            language_code=bcp47_lang,
+        )
+        used_dual_voice = False
+        resolved_speakers = [eff_primary_speaker]
+        resolved_styles = [resolved_style]
 
     try:
         response = active_client.models.generate_content(
@@ -239,6 +465,9 @@ def synthesize_tts_audio(
                 "language": eff_language,
                 "language_code": bcp47_lang,
                 "voice": eff_voice,
+                "secondary_voice": eff_secondary_voice if used_dual_voice else None,
+                "dual_voice": used_dual_voice,
+                "speaking_rate": eff_rate,
                 "style": resolved_style,
                 "output_path": resolved_path,
             },
@@ -247,11 +476,13 @@ def synthesize_tts_audio(
         tracker.record_audio(duration_sec, model_id=eff_model)
 
     logger.info(
-        "TTS audio generated (%s | voice=%s | lang=%s [%s] | %.2fs): %s",
+        "TTS audio generated (%s | voice=%s%s | lang=%s [%s] | rate=%.2f | %.2fs): %s",
         eff_model,
         eff_voice,
+        f"+{eff_secondary_voice}" if used_dual_voice else "",
         eff_language,
         bcp47_lang,
+        eff_rate,
         duration_sec,
         resolved_path,
     )
@@ -260,6 +491,11 @@ def synthesize_tts_audio(
         "duration_seconds": duration_sec,
         "model_id": eff_model,
         "voice": eff_voice,
+        "secondary_voice": eff_secondary_voice if used_dual_voice else None,
+        "dual_voice": used_dual_voice,
+        "beat_speakers": resolved_speakers,
+        "beat_styles": resolved_styles,
+        "speaking_rate": eff_rate,
         "language": eff_language,
         "language_code": bcp47_lang,
         "style_direction": resolved_style,
@@ -359,7 +595,7 @@ def slice_user_audio_segment(
 
 
 # ---------------------------------------------------------------------------
-# RV3 Single-Pass Full-Scene TTS -> Word-Timestamp Beat Alignment & Slicing
+# RV3/RV6 Single-Pass Full-Scene TTS -> Word-Timestamp Beat Alignment & Slicing
 # ---------------------------------------------------------------------------
 
 
@@ -505,16 +741,23 @@ def synthesize_scene_narration_and_align(
     enable_mastering: Optional[bool] = None,
     agent_name: Optional[str] = None,
     genai_client: Optional[Any] = None,
+    beat_speakers: Optional[Sequence[Optional[str]]] = None,
+    beat_styles: Optional[Sequence[Optional[str]]] = None,
+    dual_voice_enabled: Optional[bool] = None,
+    secondary_voice: Optional[str] = None,
+    speaking_rate: Optional[float] = None,
+    primary_speaker: Optional[str] = None,
+    secondary_speaker: Optional[str] = None,
 ) -> Optional[SceneNarrationResult]:
     """Synthesize an entire scene in 1 single TTS call, master it, align & slice per-beat WAVs.
 
     Pipeline:
-    1. Joins non-empty scene beats with ``<short pause>`` for one unbroken human
-       storytelling arc (eliminating cold per-beat TTS restarts).
-    2. Calls ``synthesize_tts_audio`` ONCE (``gemini-3.8-flash-tts``,
-       ``Part.speech_metadata`` + ``SpeechConfig.language_code``).
-    3. Applies ``master_narration_audio`` when ``cfg.audio.enable_mastering`` is True.
-    4. Runs single-pass ``transcribe_audio`` (``gemini-transcribe-1``) for exact word
+    1. Emits per-beat ``types.Part(text=..., speech_metadata=SpeechMetadata(...))``
+       inside ONE continuous ``generate_content`` call (``MultiSpeakerVoiceConfig``
+       when ``dual_voice_enabled=True`` and >= 2 distinct speakers appear, else
+       single-voice ``VoiceConfig`` with per-beat vocal style modulation).
+    2. Applies ``master_narration_audio`` when ``cfg.audio.enable_mastering`` is True.
+    3. Runs single-pass ``transcribe_audio`` (``gemini-transcribe-1``) for exact word
        timestamps, aligns every beat boundary via ``align_beats_to_transcript_words``,
        and slices exact per-beat WAVs via ``slice_user_audio_segment``.
     """
@@ -530,8 +773,7 @@ def synthesize_scene_narration_and_align(
         else bool(getattr(getattr(cfg, "audio", None), "enable_mastering", True))
     )
 
-    non_empty_beats = [b for b in clean_beats if b]
-    combined_script = " <short pause> ".join(non_empty_beats)
+    combined_script = " <short pause> ".join(b for b in clean_beats if b)
     scene_prefix = f"scene_{scene_id}_tts" if scene_id else "scene_tts"
 
     tts_res = synthesize_tts_audio(
@@ -541,10 +783,18 @@ def synthesize_scene_narration_and_align(
         style_direction=style_direction,
         model_id=model_id,
         output_dir=output_dir,
+        speaking_rate=speaking_rate,
         prefix=scene_prefix,
         scene_id=scene_id,
         agent_name=agent_name,
         genai_client=genai_client,
+        beats=clean_beats,
+        beat_speakers=beat_speakers,
+        beat_styles=beat_styles,
+        dual_voice_enabled=dual_voice_enabled,
+        secondary_voice=secondary_voice,
+        primary_speaker=primary_speaker,
+        secondary_speaker=secondary_speaker,
     )
     if not tts_res:
         return None
@@ -614,6 +864,11 @@ def synthesize_scene_narration_and_align(
         transcript=transcript_doc,
         model_id=tts_res["model_id"],
         voice=tts_res["voice"],
+        secondary_voice=tts_res.get("secondary_voice"),
+        dual_voice=bool(tts_res.get("dual_voice", False)),
+        beat_speakers=list(tts_res.get("beat_speakers") or []),
+        beat_styles=list(tts_res.get("beat_styles") or []),
+        speaking_rate=float(tts_res.get("speaking_rate", cfg.tts.speaking_rate)),
         language=tts_res["language"],
         mastered=mastered,
     )
@@ -623,6 +878,7 @@ __all__ = [
     "DEFAULT_STYLE_DIRECTION",
     "SceneNarrationResult",
     "align_beats_to_transcript_words",
+    "build_scene_tts_request",
     "build_tts_content",
     "generate_tts_audio_tool_fn",
     "slice_user_audio_segment",

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "storyboard_studio_tools": {
+      "command": "python",
+      "args": [
+        "../../storyboard-agent/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

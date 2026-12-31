@@ -1,43 +1,41 @@
-# IMPORTANT TODOs — Tomorrow Morning's Priority Execution Plan
+# IMPORTANT TODOs — Completed Milestones & Active Tracking
 
-> **Created**: 2026-12-27  
-> **Status**: Priority 1 **IN EXECUTION**; Priority 2 moved to [`TODO_BACKLOG.md`](file:///d:/software-dev/storyboard-ai/TODO_BACKLOG.md) as **`BACKLOG-06 [HIGH PRIORITY]`**; Priority 3 queued.  
-> **Git Baseline**: `feature/storyboard-agent` @ `a707a5a` (`updated story board agent v1`, 235/235 offline tests passing, 10.00/10 pylint)
-
----
-
-## Priority 1 — Crisp Native-720p Vector Typography (Zero Text Inside ImageGen + Post-Omni `<svg>` Compositing) — *[IN EXECUTION]*
-
-### Root Cause Diagnosed From the 5-Minute Marathi Video
-Text inside the video looked soft/blurry at several points due to **two compounding causes**:
-1. **`360p` Omni Diffusion Destroys Pre-Composited Text**: Both Nano Banana baked text and pre-Omni `<svg>` banners (`चित्रकूटचे तपोवन`, `वात्सल्याचा पाळणा`) were fed *into* `gemini-omni-1.2-flash` at `360p` (`640×360`) where small Devanagari glyphs shrink to ~8–12 px tall, blur during video diffusion, and cannot be restored by `360p → 720p` upscaling.
-2. **Baked AI Typography Limits Quality & Translation**: Letting Nano Banana draw text directly inside 2×2 panels mixes lettering into raster artwork, risks Indic glyph artifacts, and prevents `$0` text translation later.
-
-### Execution Plan (Clean Separation of Art vs. Typography)
-1. **Strict Zero-Text Rule in `tools/grid_panel_tool.py`**:
-   - Instruct `gemini-nano-banana-3` explicitly: **STRICTLY ZERO TEXT, ZERO BANNERS, ZERO LABELS, ZERO WORDS, ZERO LETTERS anywhere inside the illustration** — pure visual whiteboard storytelling art ONLY, leaving clean `#FFFFFF` breathing space in the upper safe zone (`y < 22%`) for callouts.
-2. **Run Omni Motion & Hand-Drawing on 100% Text-Free Artwork**:
-   - Generate Omni (`360p→720p` or `720p`) and trace `ink_stroke` hand-drawing strictly on pure visual panels (zero text ever passes through `360p` diffusion!).
-3. **Post-Omni Native `1280×720` Pure-Vector `<svg>` Compositing (`tools/text_overlay_tool.py` + `tools/media_tools.py` + `agents/scene_producer.py`)**:
-   - Let `gemini-4-helium` Vision QA inspect the text-free panel and propose 0–1 high-impact callout in the target language (Marathi/Hindi/English) placed in verified `#FFFFFF` top/side whitespace (`y < 22%`, strictly clear of bottom word-pop subtitles at `y > 82%`).
-   - Render the pure-vector `<svg>` callout at **full native `1280×720` RGBA** via `PyMuPDF (fitz)` + HarfBuzz (using the Color Bible `#E68A00` / `#C62828` hexes).
-   - **Composite the transparent RGBA `<svg>` layer onto the finalized `1280×720` sub-scene video AFTER Omni upsampling** using FFmpeg `overlay` with a clean `0.25s` fade-in right as the drawing completes!
-   - **Result**:
-     - **100% razor-sharp native 720p vector typography** (English & Devanagari ligatures crystal clear — zero `360p` blur ever!).
-     - **100% translatable at `$0.00`** (re-composite translated `<svg>` PNGs onto `master_clean.mp4` during `TranslationAgent` runs!).
+> **Last Updated**: 2026-12-31 (RV7 Sprint Complete)
+> **Status**: **ALL Priorities 1–3 and ALL 5 RV7 Enhancements `[DONE]`!** (Remaining future research items tracked cleanly in [`TODO_BACKLOG.md`](TODO_BACKLOG.md).)
 
 ---
 
-## Priority 2 — Antigravity (AGY)-Native Harness Mode — *[MOVED TO `TODO_BACKLOG.md` -> `BACKLOG-06 [HIGH PRIORITY]`]*
+## Priority 1 — Crisp Native-720p Vector Typography (Zero Text Inside ImageGen + Post-Omni `<svg>` Compositing) — **`[DONE]`** (RV3 / RV4 / RV7)
 
-> Moved to [`TODO_BACKLOG.md`](file:///d:/software-dev/storyboard-ai/TODO_BACKLOG.md) as **`BACKLOG-06 [HIGH PRIORITY]: Antigravity (AGY)-Native Harness Mode (feature/agy-native-director)`** (includes full capability matrix, 53%–97% cost projections, shared-core `tool_cli.py` plan, and `.agents/skills/storyboard-agy-director/SKILL.md` specification).
+- **Zero-Text Art Enforced**: `image_gen.zero_text_in_image_gen: true` keeps `2x2` full-bleed `16:9` grids 100% free of raster lettering (`tools/grid_panel_tool.py`).
+- **Post-Video Native `1280×720` `<svg>` Rendering**: Pure-vector `PyMuPDF` + HarfBuzz RGBA callouts composited after Omni upsampling (`tools/text_overlay_tool.py`).
+- **RV7 Deferred Multilingual Overlays**: `image_gen.defer_svg_to_master: true` keeps `master_clean.mp4` 100% callout-free, persists `svg_overlays.json` + `overlays/<lang>/`, and swaps target-language SVGs cleanly during translation.
 
 ---
 
-## Priority 3 — Quick Carry-Over Wins From Tonight's Telemetry (20 Minutes Total)
+## Priority 2 — Antigravity (AGY)-Native Harness Mode — **`[DONE]`** (RV5 / RV6 / RV7)
 
-1. **`$2.09` Instant Cost Fix on Standalone ADK Mode (`tools/segmentation_tool.py`)**:
-   - Cap `sam3_group_identifier` (`gemini-4-helium`) with `thinking_level="low"`, `max_output_tokens=256`, and `response_mime_type="application/json"`.
-   - Eliminates the runaway ~9,600 tokens/panel (`$2.11` across 27 calls) + 5 JSON parse fallbacks, immediately dropping standalone 5-minute full-Omni ADK videos from **`$6.64` (`$1.31/min`) → `~$4.55` (`$0.90/min`)**!
-2. **Implement `[BACKLOG-05]` Persistent Reusable BGM Library (`assets/bgm_library/`)**:
-   - Wire `assets/bgm_library/library.json` (already seeded with our paid `indian_classical_bansuri_tanpura_devotional.mp3`) + `select_or_generate_bgm(...)` so both Standalone ADK mode and AGY-Native mode reuse matching tracks for `$0.00` and auto-archive every new Lyria generation.
+- Shipped official Antigravity plugin bundle **`plugins/storyboard-studio/` (v1.2.0)** with **5 progressive-disclosure skills**, **21 strictly non-LLM Stdio MCP tools** (`storyboard-agent/mcp_server.py` + `tool_cli.py`), `<50ms` `PreToolUse` safety/budget guard (`hooks/pre_media_guard.py`), workspace registration (`.agents/plugins.json`), and global installer (`scripts/install_agy_plugin.py`).
+- Verified live on full 8-chapter Humanized USD-to-INR Documentary at **`$1.0178` (`$0.1281/min`, `$0.0000` LLM, `$0.0000` ImageGen, `$0.0000` Lyria)** — **3.15× cheaper/min than RV4**!
+
+---
+
+## Priority 3 — Telemetry Cost Fixes & Reusable BGM Library — **`[DONE]`** (RV4 / RV6 / RV7)
+
+1. **SAM 3 Group Identifier Token Cap (`tools/segmentation_tool.py`) — `[DONE]`**: Capped `gemini-4-helium` to `thinking_level="minimal"`, `max_output_tokens=512`, JSON mode, plus zero-LLM `segment_panel_with_groups` for AGY mode.
+2. **`[BACKLOG-05]` Persistent Reusable BGM Library (`assets/bgm_library/`) — `[DONE]`**: Implemented `load_bgm_library`, `save_track_to_bgm_library`, `choose_matching_library_track`, and `select_or_generate_bgm` (`bgm.library_mode: "reuse_or_generate"`) in `tools/bgm_tool.py`, wired across `adk_tools.py`, `director_agent.py`, and `media_gateway.py` — alongside `$0.00` Pure-NumPy organic procedural music (`tools/music_primitives.py`) enabled by default!
+
+---
+
+## RV7 Enhancements (User Feedback — 2026-12-31) — **`[ALL 5 DONE]`**
+
+1. **`[DONE]` Text-Free `master_clean.mp4` + Reusable `svg_overlays.json` for Multilingual On-Screen Callout Translation**:
+   - Implemented `composite_timed_svg_overlays`, `save_svg_overlays_manifest`, `load_svg_overlays_manifest` (`tools/text_overlay_tool.py`), `image_gen.defer_svg_to_master: true`, and swappable target-language SVG overlays in `sb_assemble_master`, `sb_translate_video`, `director_agent.py`, and `translation_agent.py`.
+2. **`[DONE]` Word-Pop Color Highlighting in Translated Videos (`subtitles.translated_word_pop: true`)**:
+   - Runs 1 `gemini-transcribe-1` pass on `translated_audio_<lang>.wav` (with clean fallback to proportional chunked cues) for frame-accurate WCAG AAA color-pop highlighting in Hindi/Marathi/translated dubs.
+3. **`[DONE]` Target Duration & Deep-Causality Story Prompting + Strict HITL Gate**:
+   - Added auto-duration sizing (±15% at calm `112 WPM`), **"Close Every 'Why Not?' Causal Loop"** trade-off rule, and explicit HITL confirmation gate across `story_architect.py`, `rules/AGENTS.md`, and `skills/storyboard-director/SKILL.md`.
+4. **`[DONE]` Web Studio UI → Antigravity (AGY) Auto-Detected Bridge**:
+   - Added documented local `ConversationService` bridge (`web/agy_bridge.py`), `GET /api/harness/status`, `POST /api/runs` `harness: "adk" | "agy"`, and auto-detected Web UI Harness Selector (shown ONLY when Antigravity is reachable; hidden cleanly otherwise; verified with offline unit + headless Chrome Playwright E2E tests).
+5. **`[DONE]` Verbatim Autobiography / Monologue Mode Verification & Updated Docs/Dependencies**:
+   - Added offline integration verification for `script_editable=False` + `audio_locked=True` verbatim preservation and adaptive draw timing (`tests/integration/test_rv7_verbatim_and_overlays.py`), refreshed `requirements.txt`, and rewrote root `README.md` for RV7.

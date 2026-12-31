@@ -88,6 +88,7 @@ class ImageGenConfig(BaseModel):
     proactive_svg_callouts: bool = True
     zero_text_in_image_gen: bool = True
     svg_overlay_stage: Literal["post_video", "pre_video"] = "post_video"
+    defer_svg_to_master: bool = True
     style_preset: str = "whiteboard_selective_color"
     whiteboard_outline_style: str = DEFAULT_WHITEBOARD_STYLE
 
@@ -105,14 +106,22 @@ class ImageGenConfig(BaseModel):
 
 
 class VideoGenConfig(BaseModel):
-    """AI motion-video generation settings (enabled by default, <=1 call/sub-scene)."""
+    """AI motion-video generation settings (selective hybrid default, <=1 call/sub-scene)."""
 
     enabled: bool = True
     provider: Literal["gemini_omni", "veo"] = "gemini_omni"
     resolution: Literal["360p", "720p"] = "360p"
+    hero_resolution: Literal["720p", "360p"] = "720p"
+    action_resolution: Literal["360p", "720p"] = "360p"
     upscale_to_720p: bool = True
     max_calls_per_subscene: int = Field(default=1, ge=0, le=1)
-    scope: Literal["none", "climax", "last_panel", "random_50", "all_panels"] = "all_panels"
+    max_omni_ratio: float = Field(default=0.12, ge=0.0, le=1.0)
+    max_hero_clips_per_video: int = Field(default=2, ge=0, le=50)
+    max_action_clips_per_video: int = Field(default=2, ge=0, le=50)
+    guarantee_opening_hook_omni: bool = True
+    scope: Literal[
+        "agent_selective", "all_panels", "climax", "last_panel", "random_50", "none"
+    ] = "agent_selective"
     mode: Literal["after_drawing", "video_only", "drawing_only"] = "after_drawing"
     duration_seconds: int = Field(default=5, ge=1, le=15)
     use_motion_first_frame_for_drawing: bool = True
@@ -135,6 +144,7 @@ class LivelinessConfig(BaseModel):
     model: str = "gemini-4-neon"
     thinking_level: Literal["minimal", "low", "medium", "high", "xhigh"] = "medium"
     backend: Literal["canvas_2d", "python_layered"] = "canvas_2d"
+    use_motion_primitives_library: bool = True
     max_static_hold_sec: float = Field(default=1.5, ge=0.0, le=10.0)
     fps: int = Field(default=24, ge=12, le=60)
     max_codegen_retries: int = Field(default=2, ge=0, le=5)
@@ -142,27 +152,44 @@ class LivelinessConfig(BaseModel):
 
 
 class BgmConfig(BaseModel):
-    """Background music generation and sidechain ducking settings."""
+    """Background music settings: Lyria default OFF, $0.00 procedural musical soundtrack default ON."""
 
-    enabled: bool = True
+    enabled: bool = False
     duck_volume_db: float = Field(default=-22.0, le=0.0, ge=-60.0)
+    library_mode: Literal["reuse_or_generate", "library_only", "always_generate"] = (
+        "reuse_or_generate"
+    )
+    procedural_music_enabled: bool = True
+    procedural_music_volume_db: float = Field(default=-22.0, le=0.0, ge=-60.0)
+    music_library_dir: str = "assets/bgm_library"
 
 
 class TtsConfig(BaseModel):
-    """Text-to-speech synthesis settings."""
+    """Text-to-speech synthesis and dual-voice dialogue settings."""
 
+    dual_voice_enabled: bool = True
     voice: str = "Sulafat"
-    target_wpm: int = Field(default=115, ge=60, le=220)
-    speaking_rate: float = Field(default=1.0, ge=0.5, le=2.0)
+    secondary_voice: str = "Puck"
+    primary_speaker: str = "Host"
+    secondary_speaker: str = "CoHost"
+    target_wpm: int = Field(default=112, ge=60, le=220)
+    speaking_rate: float = Field(default=0.88, ge=0.5, le=2.0)
     single_pass_scene_narration: bool = True
 
 
 class AudioConfig(BaseModel):
-    """Broadcast voice mastering and procedural dry-erase marker Foley settings."""
+    """Broadcast voice mastering, procedural SFX library, marker Foley, and ambient bed settings."""
 
     enable_mastering: bool = True
     enable_marker_foley: bool = True
     marker_foley_volume_db: float = Field(default=-24.0, le=0.0, ge=-60.0)
+    enable_sfx_library: bool = True
+    sfx_library_dir: str = "assets/sfx_library"
+    enable_ambient_bed: bool = True
+    ambient_bed_volume_db: float = Field(default=-28.0, le=0.0, ge=-60.0)
+    enable_transition_whoosh: bool = True
+    enable_callout_pop: bool = True
+    enable_chapter_swell: bool = True
 
 
 class DrawConfig(BaseModel):
@@ -176,6 +203,7 @@ class SubtitlesConfig(BaseModel):
 
     word_pop_enabled: bool = True
     words_per_chunk: int = Field(default=4, ge=1, le=10)
+    translated_word_pop: bool = True
 
 
 class IntroOutroConfig(BaseModel):
@@ -428,6 +456,8 @@ def _extract_env_overrides(env: Mapping[str, str]) -> Dict[str, Any]:
         _set("video_gen.enabled", _parse_bool(env["STORYBOARD_VIDEO_ENABLED"]))
     if "STORYBOARD_VIDEO_PROVIDER" in env:
         _set("video_gen.provider", env["STORYBOARD_VIDEO_PROVIDER"].strip())
+    if "STORYBOARD_VIDEO_SCOPE" in env:
+        _set("video_gen.scope", env["STORYBOARD_VIDEO_SCOPE"].strip())
     if "STORYBOARD_VIDEO_RESOLUTION" in env:
         _set("video_gen.resolution", env["STORYBOARD_VIDEO_RESOLUTION"].strip())
     if "STORYBOARD_VIDEO_UPSCALE_TO_720P" in env:
@@ -443,16 +473,41 @@ def _extract_env_overrides(env: Mapping[str, str]) -> Dict[str, Any]:
         _set("image_gen.zero_text_in_image_gen", _parse_bool(env["STORYBOARD_ZERO_TEXT_IN_IMAGE_GEN"]))
     if "STORYBOARD_SVG_OVERLAY_STAGE" in env:
         _set("image_gen.svg_overlay_stage", env["STORYBOARD_SVG_OVERLAY_STAGE"].strip())
+    if "STORYBOARD_DEFER_SVG_TO_MASTER" in env:
+        _set("image_gen.defer_svg_to_master", _parse_bool(env["STORYBOARD_DEFER_SVG_TO_MASTER"]))
     if "STORYBOARD_LIVELINESS_ENABLED" in env:
         _set("liveliness.enabled", _parse_bool(env["STORYBOARD_LIVELINESS_ENABLED"]))
+    if "STORYBOARD_LIVELINESS_MODEL" in env:
+        _set("liveliness.model", env["STORYBOARD_LIVELINESS_MODEL"].strip())
+    if "STORYBOARD_ENABLE_SFX_LIBRARY" in env:
+        _set("audio.enable_sfx_library", _parse_bool(env["STORYBOARD_ENABLE_SFX_LIBRARY"]))
+    if "STORYBOARD_ENABLE_AMBIENT_BED" in env:
+        _set("audio.enable_ambient_bed", _parse_bool(env["STORYBOARD_ENABLE_AMBIENT_BED"]))
     if "STORYBOARD_BGM_ENABLED" in env:
         _set("bgm.enabled", _parse_bool(env["STORYBOARD_BGM_ENABLED"]))
+    if "STORYBOARD_BGM_LIBRARY_MODE" in env:
+        _set("bgm.library_mode", env["STORYBOARD_BGM_LIBRARY_MODE"].strip())
+    if "STORYBOARD_PROCEDURAL_MUSIC" in env:
+        _set("bgm.procedural_music_enabled", _parse_bool(env["STORYBOARD_PROCEDURAL_MUSIC"]))
+    if "STORYBOARD_DUAL_VOICE" in env:
+        _set("tts.dual_voice_enabled", _parse_bool(env["STORYBOARD_DUAL_VOICE"]))
+    if "STORYBOARD_TTS_SECONDARY_VOICE" in env:
+        _set("tts.secondary_voice", env["STORYBOARD_TTS_SECONDARY_VOICE"].strip())
+    if "STORYBOARD_TTS_SPEAKING_RATE" in env:
+        _set("tts.speaking_rate", float(env["STORYBOARD_TTS_SPEAKING_RATE"]))
+    if "STORYBOARD_GUARANTEE_OPENING_HOOK" in env:
+        _set(
+            "video_gen.guarantee_opening_hook_omni",
+            _parse_bool(env["STORYBOARD_GUARANTEE_OPENING_HOOK"]),
+        )
     if "STORYBOARD_DRAW_STYLE" in env:
         _set("draw.style", env["STORYBOARD_DRAW_STYLE"].strip())
     if "STORYBOARD_SCENE_TRANSITION" in env:
         _set("execution.scene_transition", env["STORYBOARD_SCENE_TRANSITION"].strip())
     if "STORYBOARD_WORD_POP_SUBTITLES" in env:
         _set("subtitles.word_pop_enabled", _parse_bool(env["STORYBOARD_WORD_POP_SUBTITLES"]))
+    if "STORYBOARD_TRANSLATED_WORD_POP" in env:
+        _set("subtitles.translated_word_pop", _parse_bool(env["STORYBOARD_TRANSLATED_WORD_POP"]))
     if "STORYBOARD_INTRO_OUTRO_ENABLED" in env:
         _set("intro_outro.enabled", _parse_bool(env["STORYBOARD_INTRO_OUTRO_ENABLED"]))
     if "STORYBOARD_WARN_AT_USD" in env:

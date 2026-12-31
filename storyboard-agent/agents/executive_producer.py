@@ -16,6 +16,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,11 @@ from google.adk import Agent, Context
 from pydantic import BaseModel, Field
 
 from agents.av_sync_agent import create_av_sync_agent
+from agents.motion_director import (
+    annotate_scenes_with_motion_plan,
+    create_motion_director_agent,
+    plan_video_motion_tiers,
+)
 from agents.scene_producer import SceneProductionResult, create_scene_producer_agent, produce_scene
 from core.config import StoryboardConfig, get_default_config
 from core.cost_engine import BudgetExceededError, attribution_scope, get_current_ledger
@@ -83,6 +89,7 @@ class ExecutiveProductionResult(BaseModel):
     completed_part_videos: List[str] = Field(default_factory=list)
     scene_results: List[SceneProductionResult] = Field(default_factory=list)
     skipped_resumed_scenes: List[int] = Field(default_factory=list)
+    missing_scene_numbers: List[int] = Field(default_factory=list)
     manifest_path: Optional[str] = None
     budget_warning_triggered: bool = False
     budget_halted: bool = False
@@ -306,12 +313,19 @@ def execute_production_plan(
     eff_output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = eff_output_dir / "manifest.json"
 
+    # RV4 MotionDirectorAgent: allocate selective Omni Hero (720p) / Action (360p) vs SB.* code_animation
+    # globally across the entire video respecting max_omni_ratio, clip caps & budget!
+    motion_plan = plan_video_motion_tiers(scenes, config=cfg)
+    annotated_scenes = annotate_scenes_with_motion_plan(scenes, motion_plan)
+    if state is not None:
+        state["motion_directive_plan"] = motion_plan.model_dump(mode="json")
+
     schedule = build_execution_schedule(
-        scenes,
+        annotated_scenes,
         max_parallel_scenes=max_parallel_scenes,
         config=cfg,
     )
-    scene_by_num = {int(s.get("part_number") or (i + 1)): s for i, s in enumerate(scenes)}
+    scene_by_num = {int(s.get("part_number") or (i + 1)): s for i, s in enumerate(annotated_scenes)}
 
     manifest = _load_or_init_manifest(
         manifest_path,
@@ -319,7 +333,7 @@ def execute_production_plan(
         target_language=target_language,
         script_editable=script_editable,
         audio_locked=audio_locked,
-        scenes=scenes,
+        scenes=annotated_scenes,
         cfg=cfg,
     )
     save_manifest(manifest, manifest_path)
@@ -356,6 +370,33 @@ def execute_production_plan(
         except OSError as save_exc:
             logger.warning("Failed persisting manifest.json: %s", save_exc)
 
+    def _is_scene_complete(res: Optional[SceneProductionResult]) -> bool:
+        return bool(
+            res is not None
+            and res.status == "completed"
+            and res.part_clean_video_path
+            and os.path.exists(res.part_clean_video_path)
+        )
+
+    def _runner_accepts_skip_web_refs(runner_callable: Callable[..., Any]) -> bool:
+        try:
+            sig = inspect.signature(runner_callable)
+            if "skip_web_refs" in sig.parameters:
+                return True
+            return any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _compute_missing_scene_numbers() -> List[int]:
+        return [
+            num
+            for num in sorted(scene_by_num)
+            if not _is_scene_complete(results_by_num.get(num))
+        ]
+
     def _build_budget_halted_result(exc: BudgetExceededError) -> ExecutiveProductionResult:
         manifest.status = "failed"
         manifest.error_message = str(exc)
@@ -364,8 +405,10 @@ def execute_production_plan(
             for n in sorted(results_by_num)
             if results_by_num[n].part_clean_video_path
         ]
+        missing_so_far = _compute_missing_scene_numbers()
         if state is not None:
             state["completed_part_videos"] = completed_so_far
+            state["missing_scene_numbers"] = missing_so_far
             state["execution_schedule"] = schedule.model_dump(mode="json")
             state["manifest_path"] = str(manifest_path)
         return ExecutiveProductionResult(
@@ -374,6 +417,7 @@ def execute_production_plan(
             completed_part_videos=completed_so_far,
             scene_results=[results_by_num[n] for n in sorted(results_by_num)],
             skipped_resumed_scenes=skipped_resumed,
+            missing_scene_numbers=missing_so_far,
             manifest_path=str(manifest_path),
             budget_warning_triggered=True,
             budget_halted=True,
@@ -467,6 +511,45 @@ def execute_production_plan(
                         entry = sc_res.to_manifest_entry(sc_plan)
                         manifest = _checkpoint_scene_to_manifest(manifest, manifest_path, entry)
 
+            # RV5 Automatic Sequential Recovery Pass: retry any failed scenes once with skip_web_refs=True
+            failed_nums = _compute_missing_scene_numbers()
+            if failed_nums:
+                logger.warning(
+                    "[ExecutiveProducer] Running 1 automatic sequential recovery pass "
+                    "(skip_web_refs=True) for failed scene(s): %s",
+                    failed_nums,
+                )
+                pass_skip_flag = _runner_accepts_skip_web_refs(runner_fn)
+                for p_num in failed_nums:
+                    try:
+                        rec_budget = _check_budget_guardrails(cfg)
+                        if rec_budget.warning_triggered:
+                            budget_warned = True
+                    except BudgetExceededError as exc:
+                        return _build_budget_halted_result(exc)
+
+                    sc_plan = scene_by_num[p_num]
+                    use_prev = bool(sc_plan.get("use_prev_scene_ref", False))
+                    prev_ref = last_panel_by_num.get(p_num - 1) if use_prev else None
+                    rec_kwargs: Dict[str, Any] = {
+                        "target_language": target_language,
+                        "script_editable": script_editable,
+                        "audio_locked": audio_locked,
+                        "master_audio_path": master_audio_path,
+                        "prev_scene_ref": prev_ref,
+                        "max_grid_retries": max_grid_retries,
+                        "keep_intermediates": keep_intermediates,
+                        "config": cfg,
+                        "state": state,
+                    }
+                    if pass_skip_flag:
+                        rec_kwargs["skip_web_refs"] = True
+                    sc_res = runner_fn(sc_plan, **rec_kwargs)
+                    results_by_num[p_num] = sc_res
+                    last_panel_by_num[p_num] = sc_res.last_panel_path
+                    entry = sc_res.to_manifest_entry(sc_plan)
+                    manifest = _checkpoint_scene_to_manifest(manifest, manifest_path, entry)
+
             # Final post-batch budget guardrail check (handled cleanly without crashing!)
             try:
                 post_status = _check_budget_guardrails(cfg)
@@ -483,19 +566,22 @@ def execute_production_plan(
         for r in ordered_results
         if r.part_clean_video_path and os.path.exists(r.part_clean_video_path)
     ]
+    missing_nums = _compute_missing_scene_numbers()
     failed = [r for r in ordered_results if r.status != "completed"]
 
     if state is not None:
         state["completed_part_videos"] = part_videos
+        state["missing_scene_numbers"] = missing_nums
         state["execution_schedule"] = schedule.model_dump(mode="json")
         state["manifest_path"] = str(manifest_path)
 
     return ExecutiveProductionResult(
-        status="completed" if not failed else ("partial" if part_videos else "failed"),
+        status="completed" if not missing_nums else ("partial" if part_videos else "failed"),
         schedule=schedule,
         completed_part_videos=part_videos,
         scene_results=ordered_results,
         skipped_resumed_scenes=skipped_resumed,
+        missing_scene_numbers=missing_nums,
         manifest_path=str(manifest_path),
         budget_warning_triggered=budget_warned,
         budget_halted=False,
@@ -572,6 +658,7 @@ def create_executive_producer_agent(
     )
     sub_agents = (
         [
+            create_motion_director_agent(config=cfg, model=model),
             create_scene_producer_agent(config=cfg, model=model, include_sub_agents=False),
             create_av_sync_agent(config=cfg, model=model),
         ]

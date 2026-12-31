@@ -265,7 +265,8 @@ def test_tts_default_model_language_voice_direction_and_cost_ledger(tmp_path: Pa
     assert "[voice direction:" not in part.text
     assert "<short pause>" in part.text
     assert part.speech_metadata is not None
-    assert part.speech_metadata.style == "warm storytelling pace with dramatic pauses"
+    assert part.speech_metadata.style.startswith("warm storytelling pace with dramatic pauses")
+    assert "unhurried" in part.speech_metadata.style
     speech_cfg = call["config"].speech_config
     assert speech_cfg.language_code == "hi-IN"
     assert speech_cfg.voice_config.prebuilt_voice_config.voice_name == "Kore"
@@ -313,7 +314,9 @@ def test_tts_default_sulafat_style_metadata_and_lite_override_pcm_fallback(tmp_p
     assert res["voice"] == "Sulafat"
     assert res["language"] == "marathi"
     assert res["language_code"] == "mr-IN"
-    assert res["style_direction"] == tts_tool.DEFAULT_STYLE_DIRECTION
+    assert res["speaking_rate"] == pytest.approx(0.88)
+    assert res["style_direction"].startswith(tts_tool.DEFAULT_STYLE_DIRECTION)
+    assert "unhurried" in res["style_direction"]
     assert abs(res["duration_seconds"] - 1.25) < 0.05
 
     call = fake_client.models.calls[0]
@@ -323,7 +326,7 @@ def test_tts_default_sulafat_style_metadata_and_lite_override_pcm_fallback(tmp_p
     assert "<breath>" in part.text
     assert "[voice direction:" not in part.text
     assert part.speech_metadata is not None
-    assert part.speech_metadata.style == tts_tool.DEFAULT_STYLE_DIRECTION
+    assert part.speech_metadata.style == res["style_direction"]
     assert call["config"].speech_config.language_code == "mr-IN"
     assert call["config"].speech_config.voice_config.prebuilt_voice_config.voice_name == "Sulafat"
 
@@ -448,6 +451,121 @@ def test_synthesize_scene_narration_and_align_single_pass_with_mastering(tmp_pat
     sparse_timings = tts_tool.align_beats_to_transcript_words(beats, sparse, total_duration_sec=4.0)
     assert len(sparse_timings) == 4
     assert sparse_timings[-1][1] == pytest.approx(4.0)
+
+
+def test_synthesize_scene_dual_voice_multi_speaker_and_single_voice_per_beat_modulation(tmp_path: Path) -> None:
+    """RV6 dual-voice sends MultiSpeakerVoiceConfig + per-beat SpeechMetadata(speaker, style) in 1 TTS call."""
+    beats = [
+        "Ever wonder why your coffee costs more in Tokyo than at home?",
+        "Wait, is someone secretly flipping a giant price switch?",
+        "Not quite! Picture a huge busy marketplace trading currencies like fruit.",
+        "Coins go up, coins slide down, every trade spins money round!",
+    ]
+    speakers = ["Host", "CoHost", "Host", "CoHost"]
+    styles = [
+        "warm, playful, unhurried cafe storyteller",
+        "curious, slightly baffled everyday friend",
+        "calm, slow, crystal-clear reassuring teacher",
+        "cheerful, rhythmic, playful poetic rhyme",
+    ]
+    wav_4s = _make_wav_bytes(duration_sec=4.0, sample_rate=24000, freq_hz=350.0)
+    tts_resp = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=SimpleNamespace(
+                    parts=[SimpleNamespace(inline_data=SimpleNamespace(data=wav_4s, mime_type="audio/wav"))]
+                )
+            )
+        ],
+        usage_metadata=SimpleNamespace(prompt_token_count=80, candidates_token_count=100),
+    )
+    tx_resp = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(audio_transcription=None, text="")]))
+        ],
+        usage_metadata=SimpleNamespace(prompt_token_count=50, candidates_token_count=10),
+    )
+
+    fake_client = _FakeGenAIClient(responses=[tts_resp, tx_resp])
+    ctx = _make_offline_ctx(tmp_path)
+
+    with run_context_scope(ctx):
+        res = tts_tool.synthesize_scene_narration_and_align(
+            beats=beats,
+            beat_speakers=speakers,
+            beat_styles=styles,
+            dual_voice_enabled=True,
+            voice="Sulafat",
+            secondary_voice="Puck",
+            speaking_rate=0.88,
+            language="english",
+            scene_id="s1_dual",
+            enable_mastering=False,
+            genai_client=fake_client,
+        )
+
+    assert res is not None
+    assert res.dual_voice is True
+    assert res.voice == "Sulafat"
+    assert res.secondary_voice == "Puck"
+    assert res.beat_speakers == speakers
+    assert res.speaking_rate == pytest.approx(0.88)
+    assert len(res.beat_audio_paths) == 4
+
+    # Verify exact Gemini 3.8 MultiSpeakerVoiceConfig contract (NO voice_config alongside multi_speaker_voice_config!)
+    tts_call = fake_client.models.calls[0]
+    speech_cfg = tts_call["config"].speech_config
+    assert speech_cfg.language_code == "en-US"
+    assert speech_cfg.voice_config is None
+    assert speech_cfg.multi_speaker_voice_config is not None
+    spk_cfgs = speech_cfg.multi_speaker_voice_config.speaker_voice_configs
+    assert len(spk_cfgs) == 2
+    assert spk_cfgs[0].speaker == "Host"
+    assert spk_cfgs[0].voice_config.prebuilt_voice_config.voice_name == "Sulafat"
+    assert spk_cfgs[1].speaker == "CoHost"
+    assert spk_cfgs[1].voice_config.prebuilt_voice_config.voice_name == "Puck"
+
+    # Verify 4 separate per-beat Parts with SpeechMetadata(speaker, style) and <short pause> on beats 1..3
+    parts = tts_call["contents"][0].parts
+    assert len(parts) == 4
+    for idx, part in enumerate(parts):
+        assert part.speech_metadata is not None
+        assert part.speech_metadata.speaker == speakers[idx]
+        assert part.speech_metadata.style.startswith(styles[idx])
+        if idx < 3:
+            assert part.text.endswith("<short pause>")
+        else:
+            assert not part.text.endswith("<short pause>")
+
+    # Single-voice mode (dual_voice_enabled=False): still sends 4 per-beat modulated Parts with VoiceConfig!
+    fake_single = _FakeGenAIClient(responses=[tts_resp, tx_resp])
+    with run_context_scope(ctx):
+        res_single = tts_tool.synthesize_scene_narration_and_align(
+            beats=beats,
+            beat_speakers=speakers,
+            beat_styles=styles,
+            dual_voice_enabled=False,
+            voice="Sulafat",
+            speaking_rate=0.88,
+            language="english",
+            scene_id="s1_single",
+            enable_mastering=False,
+            genai_client=fake_single,
+        )
+
+    assert res_single is not None
+    assert res_single.dual_voice is False
+    assert res_single.secondary_voice is None
+    single_call = fake_single.models.calls[0]
+    single_cfg = single_call["config"].speech_config
+    assert single_cfg.multi_speaker_voice_config is None
+    assert single_cfg.voice_config.prebuilt_voice_config.voice_name == "Sulafat"
+    single_parts = single_call["contents"][0].parts
+    assert len(single_parts) == 4
+    for idx, part in enumerate(single_parts):
+        assert part.speech_metadata is not None
+        assert part.speech_metadata.speaker is None
+        assert part.speech_metadata.style.startswith(styles[idx])
 
 
 # ---------------------------------------------------------------------------
@@ -617,9 +735,13 @@ def test_bgm_disabled_config_makes_zero_calls(tmp_path: Path, monkeypatch: pytes
     assert ctx.ledger.total_cost_usd == 0.0
 
 
-def test_bgm_rv3_default_enabled_devotional_mood_and_minus_22db_ducking(tmp_path: Path) -> None:
-    """RV3 defaults bgm.enabled=True & duck_volume_db=-22.0 and supports devotional mood prompts."""
-    ctx = _make_offline_ctx(tmp_path)
+def test_bgm_rv4_default_disabled_and_devotional_opt_in_minus_22db_ducking(tmp_path: Path) -> None:
+    """RV4 defaults bgm.enabled=False (replaced by $0.00 ambient pad) and duck_volume_db=-22.0 when opted in."""
+    default_ctx = _make_offline_ctx(tmp_path / "default_off")
+    assert default_ctx.config.bgm.enabled is False
+    assert default_ctx.config.bgm.duck_volume_db == pytest.approx(-22.0)
+
+    ctx = _make_offline_ctx(tmp_path, overrides={"bgm.enabled": True})
     assert ctx.config.bgm.enabled is True
     assert ctx.config.bgm.duck_volume_db == pytest.approx(-22.0)
 

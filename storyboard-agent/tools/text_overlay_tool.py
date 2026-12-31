@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import textwrap
 import uuid
 import xml.etree.ElementTree as ET
@@ -1187,6 +1188,491 @@ def load_overlay_metadata_dict(path: Union[str, Path]) -> Dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+# ---------------------------------------------------------------------------
+# RV7 Deferred Timed SVG Overlays (Clean Master + Swappable Multilingual SVGs)
+# ---------------------------------------------------------------------------
+
+_POSITION_BOXES: Dict[str, Tuple[float, float, float]] = {
+    "top_left": (3.5, 3.5, 46.0),
+    "top_right": (50.5, 3.5, 46.0),
+    "top_center": (25.0, 3.5, 50.0),
+    "top": (25.0, 3.5, 50.0),
+    "bottom_left": (3.5, 62.0, 46.0),
+    "bottom_right": (50.5, 62.0, 46.0),
+    "center": (26.0, 38.0, 48.0),
+}
+
+
+def save_svg_overlays_manifest(
+    overlays: Sequence[Mapping[str, Any]],
+    path: Union[str, Path],
+) -> Path:
+    """Atomically save timed SVG overlay descriptors to ``svg_overlays.json``."""
+    payload = {
+        "schema_version": "1.0",
+        "overlays": [dict(item) for item in overlays if isinstance(item, Mapping)],
+    }
+    return atomic_write_json(path, payload)
+
+
+def load_svg_overlays_manifest(path: Union[str, Path]) -> List[Dict[str, Any]]:
+    """Load timed SVG overlay descriptors from ``svg_overlays.json`` (returns ``[]`` if missing)."""
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        return []
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed reading SVG overlays manifest %s: %s", manifest_path, exc)
+        return []
+
+    items = raw.get("overlays", []) if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+    return [dict(item) for item in items if isinstance(item, dict)]
+
+
+def _strip_svg_namespace(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _parse_svg_number(val: Optional[str], default: float) -> float:
+    if not val:
+        return default
+    match = re.search(r"-?\d+(?:\.\d+)?", str(val))
+    return float(match.group(0)) if match else default
+
+
+def _rasterize_standalone_svg_rgba(
+    svg_text: str,
+    width: int = 1280,
+    height: int = 720,
+    language: str = "english",
+    supersample: int = 2,
+) -> Image.Image:
+    """Rasterize any standalone ``<svg>`` string to RGBA, using HarfBuzz for Indic/Devanagari."""
+    ss_factor = max(1, min(4, int(supersample)))
+    render_matrix = fitz.Matrix(float(ss_factor), float(ss_factor))
+
+    if not has_complex_script(svg_text, language):
+        svg_doc = fitz.open(stream=svg_text.encode("utf-8"), filetype="svg")
+        try:
+            pix = svg_doc[0].get_pixmap(matrix=render_matrix, alpha=True)
+            overlay = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+        finally:
+            svg_doc.close()
+        if overlay.size != (width, height):
+            overlay = overlay.resize((width, height), Image.Resampling.LANCZOS)
+        return overlay
+
+    # Complex script (Devanagari/Hindi/Marathi/etc.): render pure vector chrome via MuPDF
+    # and shape every <text> element cleanly with MuPDF HarfBuzz ``insert_htmlbox``.
+    root = ET.fromstring(svg_text)
+    svg_w = _parse_svg_number(root.attrib.get("width"), float(width))
+    svg_h = _parse_svg_number(root.attrib.get("height"), float(height))
+    text_entries: List[Dict[str, Any]] = []
+
+    for parent in root.iter():
+        to_remove: List[ET.Element] = []
+        for child in list(parent):
+            if _strip_svg_namespace(child.tag) == "text":
+                lines = [
+                    "".join(sub.itertext()).strip()
+                    for sub in child
+                    if _strip_svg_namespace(sub.tag) == "tspan" and "".join(sub.itertext()).strip()
+                ]
+                if not lines:
+                    whole = "".join(child.itertext()).strip()
+                    if whole:
+                        lines = [whole]
+                if lines:
+                    text_entries.append(
+                        {
+                            "x": _parse_svg_number(child.attrib.get("x"), 40.0),
+                            "y": _parse_svg_number(child.attrib.get("y"), 60.0),
+                            "font_size": _parse_svg_number(child.attrib.get("font-size"), 26.0),
+                            "font_weight": child.attrib.get("font-weight", "700"),
+                            "fill": child.attrib.get("fill", "#111827"),
+                            "font_family": child.attrib.get("font-family")
+                            or resolve_font_stack(None, language, " ".join(lines)),
+                            "lines": lines,
+                        }
+                    )
+                to_remove.append(child)
+        for rem in to_remove:
+            parent.remove(rem)
+
+    chrome_svg = ET.tostring(root, encoding="unicode", xml_declaration=True)
+    chrome_doc = fitz.open(stream=chrome_svg.encode("utf-8"), filetype="svg")
+    chrome_pdf_bytes = chrome_doc.convert_to_pdf()
+    chrome_doc.close()
+
+    chrome_pdf = fitz.open(stream=chrome_pdf_bytes, filetype="pdf")
+    canvas_doc = fitz.open()
+    try:
+        page = canvas_doc.new_page(width=svg_w, height=svg_h)
+        page.show_pdf_page(fitz.Rect(0, 0, svg_w, svg_h), chrome_pdf, 0)
+        for item in text_entries:
+            fsz = float(item["font_size"])
+            top_y = max(0.0, float(item["y"]) - fsz * 0.95)
+            box_h = max(fsz * 1.8 * len(item["lines"]) + 20.0, 64.0)
+            rect = fitz.Rect(
+                max(0.0, float(item["x"])),
+                top_y,
+                max(float(item["x"]) + 120.0, svg_w - 24.0),
+                min(svg_h, top_y + box_h),
+            )
+            body_html = "<br/>".join(html.escape(line) for line in item["lines"])
+            snippet = (
+                f"<div style='font-family:{item['font_family']};"
+                f"font-size:{fsz:.1f}px;font-weight:{item['font_weight']};"
+                f"color:{item['fill']};line-height:1.25;'>{body_html}</div>"
+            )
+            page.insert_htmlbox(rect, snippet)
+        pix = page.get_pixmap(matrix=render_matrix, alpha=True)
+        overlay = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+    finally:
+        chrome_pdf.close()
+        canvas_doc.close()
+
+    if overlay.size != (width, height):
+        overlay = overlay.resize((width, height), Image.Resampling.LANCZOS)
+    return overlay
+
+
+def render_svg_callout_to_png(
+    svg_path: Optional[Union[str, Path]] = None,
+    output_png_path: Optional[Union[str, Path]] = None,
+    *,
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    accent_hex: Optional[str] = None,
+    position: Optional[str] = None,
+    style: CalloutStyle = "card",
+    language: Optional[str] = None,
+    width: int = 1280,
+    height: int = 720,
+    supersample: int = 2,
+) -> str:
+    """Render an existing ``.svg`` OR structured ``(title, subtitle, accent_hex, position)`` to RGBA PNG.
+
+    Handles Latin and Devanagari/Indic Unicode cleanly via PyMuPDF + HarfBuzz at
+    ``supersample`` resolution (default 2x -> native 1280x720 RGBA).
+    """
+    eff_w = max(16, int(width))
+    eff_h = max(16, int(height))
+    svg_file = Path(svg_path) if svg_path else None
+
+    if output_png_path:
+        out_png = Path(output_png_path)
+    elif svg_file is not None:
+        out_png = svg_file.with_suffix(".png")
+    else:
+        out_png = Path(utils.unique_artifact_path(prefix="svg_callout", ext="png", use_work_dir=True))
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+
+    # Path 1: Existing .svg file on disk
+    if svg_file is not None and svg_file.is_file() and svg_file.stat().st_size > 0:
+        svg_text = svg_file.read_text(encoding="utf-8")
+        inferred_lang = normalize_language_name(
+            language or ("hindi" if contains_devanagari(svg_text) else "english")
+        )
+        overlay = _rasterize_standalone_svg_rgba(
+            svg_text=svg_text,
+            width=eff_w,
+            height=eff_h,
+            language=inferred_lang,
+            supersample=supersample,
+        )
+        overlay.save(str(out_png), format="PNG")
+        return os.path.abspath(str(out_png))
+
+    # Path 2: Generate pure-vector <svg> from structured (title, subtitle, accent_hex, position)
+    clean_title = (title or "").strip()
+    if not clean_title:
+        raise ValueError("render_svg_callout_to_png requires an existing svg_path or non-empty title.")
+
+    clean_sub = (subtitle or "").strip() or None
+    pos_key = (position or "top_left").strip().lower().replace("-", "_").replace(" ", "_")
+    x_pct, y_pct, max_w_pct = _POSITION_BOXES.get(pos_key, _POSITION_BOXES["top_left"])
+    inferred_lang = normalize_language_name(
+        language or ("hindi" if contains_devanagari(f"{clean_title} {clean_sub or ''}") else "english")
+    )
+    callout = TextCallout(
+        text=clean_title,
+        subtitle=clean_sub,
+        x_pct=x_pct,
+        y_pct=y_pct,
+        max_width_pct=max_w_pct,
+        style=style,
+        color=(accent_hex or "#C62828"),
+        language=inferred_lang,
+    )
+    overlay, svg_markup = render_svg_overlay_rgba(
+        [callout], width=eff_w, height=eff_h, supersample=supersample
+    )
+    overlay.save(str(out_png), format="PNG")
+    target_svg = svg_file if svg_file is not None else out_png.with_suffix(".svg")
+    target_svg.parent.mkdir(parents=True, exist_ok=True)
+    target_svg.write_text(svg_markup, encoding="utf-8")
+    return os.path.abspath(str(out_png))
+
+
+def _probe_video_geometry(video_path: str) -> Tuple[int, int, float]:
+    """Probe ``(width, height, fps)`` of ``video_path`` via ``ffprobe`` (fallback 1280x720@24)."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,avg_frame_rate,r_frame_rate",
+        "-of",
+        "json",
+        video_path,
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        streams = json.loads(proc.stdout).get("streams") or []
+        if streams:
+            stream = streams[0]
+            vid_w = int(stream.get("width") or 1280)
+            vid_h = int(stream.get("height") or 720)
+            rate_raw = str(stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "24/1")
+            if "/" in rate_raw:
+                num_s, den_s = rate_raw.split("/", 1)
+                fps_val = float(num_s) / max(1.0, float(den_s))
+            else:
+                fps_val = float(rate_raw)
+            if fps_val <= 0.0 or fps_val > 120.0:
+                fps_val = 24.0
+            return vid_w, vid_h, fps_val
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError):
+        pass
+    return 1280, 720, 24.0
+
+
+def _resolve_timed_overlay_png(
+    entry: Mapping[str, Any],
+    default_dir: Path,
+    width: int,
+    height: int,
+    idx: int,
+) -> Optional[str]:
+    """Resolve or auto-render the RGBA PNG for a timed overlay entry (returns ``None`` if empty)."""
+    raw_png = str(entry.get("png_path") or "").strip()
+    if raw_png and os.path.isfile(raw_png) and os.path.getsize(raw_png) > 0:
+        return os.path.abspath(raw_png)
+
+    raw_svg = str(entry.get("svg_path") or "").strip()
+    title = str(entry.get("title") or entry.get("text") or "").strip()
+    subtitle = str(entry.get("subtitle") or "").strip() or None
+    accent_hex = str(entry.get("accent_hex") or entry.get("color") or "").strip() or None
+    position = str(entry.get("position") or "top_left").strip()
+    language = str(entry.get("language") or "").strip() or None
+    style_raw = str(entry.get("style") or "card").strip().lower()
+    style_val: CalloutStyle = (
+        style_raw if style_raw in ("card", "banner", "ribbon", "badge", "caption", "minimal") else "card"
+    )
+
+    if raw_svg and os.path.isfile(raw_svg) and os.path.getsize(raw_svg) > 0:
+        target_png = Path(raw_png) if raw_png else Path(raw_svg).with_suffix(".png")
+        return render_svg_callout_to_png(
+            svg_path=raw_svg,
+            output_png_path=target_png,
+            language=language,
+            width=width,
+            height=height,
+        )
+
+    if title:
+        if raw_png:
+            target_png = Path(raw_png)
+        elif raw_svg:
+            target_png = Path(raw_svg).with_suffix(".png")
+        else:
+            overlay_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(entry.get("overlay_id") or f"ov_{idx + 1}")).strip("_")
+            target_png = default_dir / f"{overlay_id or f'ov_{idx + 1}'}.png"
+        return render_svg_callout_to_png(
+            svg_path=raw_svg or None,
+            output_png_path=target_png,
+            title=title,
+            subtitle=subtitle,
+            accent_hex=accent_hex,
+            position=position,
+            style=style_val,
+            language=language,
+            width=width,
+            height=height,
+        )
+
+    return None
+
+
+def composite_timed_svg_overlays(
+    video_path: str,
+    overlays: List[Dict[str, Any]],
+    output_path: Optional[str] = None,
+    fade_sec: float = 0.25,
+) -> Optional[str]:
+    """Composite multiple timed RGBA SVG callout overlays onto ``video_path`` in ONE FFmpeg pass.
+
+    Each overlay dict supports: ``overlay_id``, ``panel_id``, ``scene_number``,
+    ``subscene_number``, ``start_sec``, ``end_sec``, ``title``, ``subtitle``,
+    ``accent_hex``, ``position``, ``svg_path``, ``png_path``.
+    - Missing/non-existent ``png_path`` entries are auto-rendered from ``svg_path``
+      or ``(title, subtitle, accent_hex, position)`` via ``render_svg_callout_to_png``.
+    - Empty or invalid entries (e.g. ``end_sec <= start_sec`` or missing visuals)
+      are skipped gracefully; if no valid overlays remain, returns ``video_path``.
+    - Composites all overlays in a single FFmpeg ``filter_complex`` with
+      ``enable='between(t,{start},{end})'`` and optional smooth alpha fade,
+      preserving audio losslessly (``-c:a copy``) and ``yuv420p``.
+    """
+    vid_str = str(video_path or "").strip()
+    if not vid_str or not os.path.isfile(vid_str):
+        logger.error("composite_timed_svg_overlays: video not found at %s", vid_str)
+        return None
+
+    if not overlays:
+        return vid_str
+
+    video_dur = utils.get_video_duration(vid_str)
+    vid_w, vid_h, vid_fps = _probe_video_geometry(vid_str)
+    has_audio = utils.has_audio_stream(vid_str)
+
+    if output_path is not None and str(output_path).strip():
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved_out = os.path.abspath(str(target))
+    else:
+        resolved_out = utils.unique_artifact_path(prefix="timed_svg", ext="mp4", use_work_dir=True)
+
+    out_parent = Path(os.path.dirname(resolved_out))
+    valid_items: List[Tuple[str, float, float]] = []
+
+    for idx, entry in enumerate(overlays):
+        if not isinstance(entry, Mapping):
+            continue
+        try:
+            start_s = float(entry.get("start_sec", 0.0))
+            end_s = float(entry.get("end_sec", 0.0))
+        except (TypeError, ValueError):
+            continue
+
+        start_s = max(0.0, start_s)
+        if video_dur > 0.0:
+            if start_s >= video_dur:
+                continue
+            end_s = min(video_dur, end_s)
+        if end_s <= start_s + 1e-3:
+            continue
+
+        try:
+            png_path = _resolve_timed_overlay_png(entry, out_parent, vid_w, vid_h, idx)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning("Skipping invalid overlay index %d: %s", idx, exc)
+            continue
+
+        if png_path and os.path.isfile(png_path):
+            valid_items.append((png_path, start_s, end_s))
+
+    if not valid_items:
+        return vid_str
+
+    same_path = os.path.abspath(vid_str) == resolved_out
+    render_path = (
+        utils.unique_artifact_path(prefix="timed_svg_tmp", ext="mp4", output_dir=str(out_parent))
+        if same_path
+        else resolved_out
+    )
+
+    eff_fade_req = max(0.0, float(fade_sec or 0.0))
+    cmd: List[str] = ["ffmpeg", "-nostdin", "-y", "-i", vid_str]
+    filter_parts: List[str] = []
+    cur_label = "0:v"
+
+    for idx, (png_path, start_s, end_s) in enumerate(valid_items):
+        dur_s = max(0.04, end_s - start_s)
+        inp_idx = idx + 1
+        cmd.extend(
+            [
+                "-loop",
+                "1",
+                "-framerate",
+                f"{vid_fps:.3f}",
+                "-t",
+                f"{dur_s + 0.15:.4f}",
+                "-i",
+                png_path,
+            ]
+        )
+
+        ov_steps: List[str] = [f"scale={vid_w}:{vid_h}:flags=lanczos", "format=rgba"]
+        if eff_fade_req > 0.01:
+            local_fade = min(eff_fade_req, dur_s * 0.42)
+            out_start = max(0.0, dur_s - local_fade)
+            ov_steps.append(f"fade=t=in:st=0:d={local_fade:.4f}:alpha=1")
+            ov_steps.append(f"fade=t=out:st={out_start:.4f}:d={local_fade:.4f}:alpha=1")
+        ov_steps.append(f"setpts=PTS+{start_s:.4f}/TB")
+
+        ov_label = f"ov{idx}"
+        next_label = f"v{idx + 1}"
+        filter_parts.append(f"[{inp_idx}:v]{','.join(ov_steps)}[{ov_label}]")
+        filter_parts.append(
+            f"[{cur_label}][{ov_label}]overlay=0:0:"
+            f"enable='between(t,{start_s:.4f},{end_s:.4f})':"
+            f"eof_action=pass:format=auto[{next_label}]"
+        )
+        cur_label = next_label
+
+    filter_parts.append(f"[{cur_label}]format=yuv420p[outv]")
+
+    cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]"])
+    if has_audio:
+        cmd.extend(["-map", "0:a:0", "-c:a", "copy"])
+    else:
+        cmd.append("-an")
+
+    cmd.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            render_path,
+        ]
+    )
+
+    try:
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.error(
+            "composite_timed_svg_overlays FFmpeg failed: %s",
+            getattr(exc, "stderr", str(exc)),
+        )
+        if same_path and os.path.exists(render_path):
+            try:
+                os.remove(render_path)
+            except OSError:
+                pass
+        return None
+
+    if same_path:
+        os.replace(render_path, resolved_out)
+
+    if os.path.exists(resolved_out) and os.path.getsize(resolved_out) > 0:
+        logger.info("Composited %d timed SVG overlays onto video: %s", len(valid_items), resolved_out)
+        return resolved_out
+    return None
+
+
 __all__ = [
     "CalloutStyle",
     "OverlayLayerResult",
@@ -1196,15 +1682,19 @@ __all__ = [
     "WhitespaceBox",
     "apply_text_overlays",
     "build_callout_svg",
+    "composite_timed_svg_overlays",
     "contains_devanagari",
     "find_whitespace_box",
     "has_complex_script",
     "load_overlay_metadata",
     "load_overlay_metadata_dict",
+    "load_svg_overlays_manifest",
     "render_callout_overlay_rgba",
+    "render_svg_callout_to_png",
     "render_svg_overlay_rgba",
     "rerender_overlays_for_translation",
     "resolve_font_stack",
     "save_overlay_metadata",
+    "save_svg_overlays_manifest",
     "text_overlay_tool_fn",
 ]
